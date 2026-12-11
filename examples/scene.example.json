@@ -1,0 +1,56 @@
+{
+  "shader_dir": "./shaders",
+  "width": 1024,
+  "height": 1440,
+  "clear_color": [0.04, 0.14, 0.28, 1.0],
+  "tonemap": "ingame",
+  "exposure": 1.0,
+  "shadow_mode": "lit",
+  "shadow_cmp": "le",
+  "aa": "ssaa4x",
+  "camera": {
+    "target_local": [0.0, 1.0, 0.0],
+    "yaw_deg": 25.0,
+    "pitch_deg": 5.0,
+    "distance": 1.25,
+    "fov_deg": 35.0
+  },
+  "lighting": {
+    "sun_yaw_offset_deg": 20.0,
+    "sun_pitch_deg": 30.0,
+    "ambient_fill": 0.32,
+    "sheen_intensity": 0.045,
+    "sheen_power": 5.8
+  },
+  "draws": [
+    {
+      "dump_dir": "C:/path/to/FrameAnalysis-dump",
+      "draw_id": "000100",
+      "cull": "none",
+      "vb0_path": "C:/path/to/mod/body_pos.buf",
+      "vb1_path": "C:/path/to/mod/body_texcoord.buf",
+      "ib_path": "C:/path/to/mod/body.ib",
+      "ib_format": "u32",
+      "tex_overrides": {
+        "0": "C:/path/to/mod/body_albedo.dds",
+        "1": "C:/path/to/mod/body_normal.dds",
+        "2": "C:/path/to/mod/body_lightmap.dds"
+      }
+    },
+    {
+      "dump_dir": "C:/path/to/FrameAnalysis-dump",
+      "draw_id": "000101",
+      "cull": "front",
+      "vb0_path": "C:/path/to/mod/body_pos.buf",
+      "vb1_path": "C:/path/to/mod/body_texcoord.buf",
+      "ib_path": "C:/path/to/mod/body.ib",
+      "ib_format": "u32",
+      "tex_overrides": {
+        "0": "C:/path/to/mod/body_albedo.dds",
+        "1": "C:/path/to/mod/body_normal.dds",
+        "2": "C:/path/to/mod/body_lightmap.dds"
+      }
+    }
+  ],
+  "output_png": "output/preview.png"
+}

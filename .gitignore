@@ -1,0 +1,27 @@
+# Build outputs
+/target/
+*.exe
+*.pdb
+
+# Proprietary game shaders & NGX runtime logs (never commit)
+/shaders/
+/shaders/*.bin
+/ngx_logs/
+*.bin
+nvngx_dlss.dll
+_nvngx.dll
+
+# FrameAnalysis dumps, textures, buffers & rendered samples
+*.png
+*.jpg
+*.jpeg
+*.dds
+*.buf
+*.ib
+*.vb
+*.zip
+*.7z
+
+# Ad-hoc scene specs (keep tracked examples/)
+*.json
+!examples/*.json
