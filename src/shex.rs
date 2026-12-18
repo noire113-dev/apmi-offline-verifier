@@ -46,6 +46,10 @@ pub struct PsReflection {
     pub sun_dir_reg: Option<usize>,
     /// Sun color float4 register in `cb0` (`Some(2700)` or `Some(2702)` for Face-HairShadow).
     pub sun_color_reg: Option<usize>,
+    /// True when the PS is a `ColorMask 0` depth/stencil-only pass (`dcl_output` absent, or
+    /// zero constant buffers with only literal `(0,0,0,0)` / `(1,1,1,1)` written to `o0`,
+    /// e.g. `9887d1a165def2c5-ps`, `d58870dfd6d912e5-ps`, `db2546e497126574-ps`).
+    pub is_color_mask_zero_ps: bool,
 }
 
 // D3D10 / D3D11 Shader Model 4/5 opcode constants (`d3d11TokenizedProgramFormat.hpp`).
@@ -67,7 +71,9 @@ const OP_SAMPLE_L: u32 = 72;
 const OP_SAMPLE_D: u32 = 73;
 const OP_SAMPLE_B: u32 = 74;
 const OP_DCL_RESOURCE: u32 = 88;
+const OP_DCL_CONSTANT_BUFFER: u32 = 89;
 const OP_DCL_SAMPLER: u32 = 90;
+const OP_DCL_OUTPUT: u32 = 101;
 const OP_GATHER4: u32 = 109;
 const OP_GATHER4_C: u32 = 126;
 const OP_GATHER4_PO: u32 = 127;
@@ -80,6 +86,7 @@ const INSTRUCTION_SATURATE_BIT: u32 = 1 << 13;
 // Operand types (`D3D10_SB_OPERAND_TYPE`).
 const OPERAND_TEMP: u32 = 0;
 const OPERAND_INPUT: u32 = 1;
+const OPERAND_OUTPUT: u32 = 2;
 const OPERAND_IMMEDIATE32: u32 = 4;
 const OPERAND_IMMEDIATE64: u32 = 5;
 const OPERAND_SAMPLER: u32 = 6;
@@ -350,6 +357,10 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
 
     let mut has_sampler = false;
     let mut has_tex = false;
+    let mut declares_cb = false;
+    let mut declares_output = false;
+    let mut o0_writes = 0u32;
+    let mut o0_only_imm_bw = true;
 
     // Sampler clamp heuristics:
     // - MatCap: `sample_l` with dynamic `r*` LOD and non-`v*` coord
@@ -410,6 +421,12 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
         last_mov_sat_temp = None;
 
         match opcode {
+            OP_DCL_CONSTANT_BUFFER => {
+                declares_cb = true;
+            }
+            OP_DCL_OUTPUT => {
+                declares_output = true;
+            }
             OP_DCL_SAMPLER => {
                 let mode = (tok0 >> 11) & 0xF;
                 let (op, _) = parse_operand(&toks, pos, end, 0);
@@ -573,6 +590,17 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                     }
                 }
                 if ops.len() >= 2 {
+                    if ops[0].op_type == OPERAND_OUTPUT {
+                        o0_writes += 1;
+                        let is_bw = opcode == OP_MOV
+                            && ops[1].op_type == OPERAND_IMMEDIATE32
+                            && ops[1].imm_len >= 4
+                            && (ops[1].imm[..4].iter().all(|&v| v == 0)
+                                || ops[1].imm[..4].iter().all(|&v| v == 0x3F800000));
+                        if !is_bw {
+                            o0_only_imm_bw = false;
+                        }
+                    }
                     let dst_mask = ops[0].write_mask();
                     let lane_mask = match opcode {
                         OP_DP2 => 0b0011,
@@ -582,6 +610,9 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                     };
                     let mut cb0_srcs: Vec<(usize, usize, u8)> = Vec::new();
                     for (si, so) in ops[1..].iter().enumerate() {
+                        if so.op_type == OPERAND_CONSTANT_BUFFER {
+                            declares_cb = true;
+                        }
                         if let Some((slot, reg)) = so.cb_slot_and_reg() {
                             if slot == 0 {
                                 let reg_u = reg as usize;
@@ -702,6 +733,8 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
     out.matcap_or_clamp_samplers = (samp_matcap_dyn_lod | samp_ramp_sat_coord | samp_array_or_cube)
         & !samp_used_with_v_coord
         & !out.cmp_samplers;
+    out.is_color_mask_zero_ps =
+        !declares_output || (!declares_cb && o0_writes > 0 && o0_only_imm_bw);
 
     // Detect character light block base register (`2754` Body/Hair/Eye/Brow, `2756` Face, `2769` Sheer).
     // Requires ambient_tint reads `(base+2).w` & `(base+3).xy` plus one of:
@@ -958,6 +991,18 @@ mod tests {
             // Non-face shader touching cb0[2703..2704]
             assert_eq!(r.light_base, None);
             assert!(!r.uses_head_basis);
+        }
+
+        for stencil_ps in &["9887d1a165def2c5-ps.bin", "d58870dfd6d912e5-ps.bin"] {
+            if let Some(r) = try_load(stencil_ps) {
+                assert!(r.is_color_mask_zero_ps);
+            }
+        }
+        for regex_ps in &["b0913dfe2bf4e907-ps_regex.bin", "07c7684bfbb920a2-ps_regex.bin"] {
+            if let Some(r) = try_load(regex_ps) {
+                assert_eq!(r.light_base, Some(2754));
+                assert!(r.has_body_sheen_slots);
+            }
         }
 
         // 10. Sweep all .bin files in shader dir — must never panic and respect invariants

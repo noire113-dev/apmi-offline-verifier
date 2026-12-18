@@ -1,4 +1,4 @@
-# apmi-offline-verifier v1.0
+# apmi-offline-verifier v1.1
 
 **Unity DX11 / APMI (3DMigoto) FrameAnalysis 덤프용 헤드리스 하드웨어 DirectX 11 오프라인 셰이더 리플레이 및 시각 검증 도구**
 
@@ -12,20 +12,20 @@
 
 ## 주요 기능
 
-- **실제 하드웨어 DirectX 11 셰이더 리플레이**: 게임에서 추출한 원본 DXBC 버텍스·픽셀 셰이더(`*-vs.bin` / `*-ps.bin`)를 `R16G16B16A16_FLOAT` 선형 HDR 렌더 타깃과 Reverse-Z 뎁스 버퍼로 GPU에서 직접 실행합니다.
-- <strong>의존성 없는 DXBC <code>SHEX</code>/<code>SHDR</code> 바이트코드 리플렉션 (<code>src/shex.rs</code>)</strong>: `RDEF` 청크가 제거된 500개 이상의 셰이더에서도 SM4/SM5 바이트코드를 직접 파싱하여 비교 섀도우 샘플러, MatCap / Toon Ramp 클램프 샘플러, `Texture2DArray` / `TextureCube` 뷰 차원, 캐릭터 `cb0` 조명 레지스터 레이아웃(Body, Outfit, Hair, Face, Eye, Brow, Sheer/Transparent, Outline, Face-HairShadow)을 자동 판별합니다.
+- **실제 하드웨어 DirectX 11 셰이더 리플레이**: 게임에서 추출한 원본 DXBC 버텍스·픽셀 셰이더(`*-vs.bin` / `*-ps.bin` 및 `ShaderCache`의 `*_regex.bin` 변형)를 `R16G16B16A16_FLOAT` 선형 HDR 렌더 타깃과 Reverse-Z 뎁스 버퍼로 GPU에서 직접 실행합니다.
+- <strong>의존성 없는 DXBC <code>SHEX</code>/<code>SHDR</code> 바이트코드 리플렉션 (<code>src/shex.rs</code>)</strong>: `RDEF` 청크가 제거된 1,000개 이상의 셰이더에서도 SM4/SM5 바이트코드를 직접 파싱하여 비교 섀도우 샘플러, MatCap / Toon Ramp 클램프 샘플러, `Texture2DArray` / `TextureCube` 뷰 차원, `ColorMask 0` 스텐실/깊이 전용 픽셀 셰이더, 캐릭터 `cb0` 조명 레지스터 레이아웃(Body, Outfit, Hair, Face, Eye, Brow, Sheer/Transparent, Outline, Face-HairShadow)을 자동 판별합니다.
 - **다중 안티에일리어싱 & 네이티브 NVIDIA DLSS 4 / DLAA**:
   - `ssaa2x` / `ssaa4x` — 선형 HDR 슈퍼샘플링 + 박스 다운샘플 (템포럴 블러 없이 속눈썹, 얇은 옷감 디테일, 외곽선을 선명하게 렌더링).
   - `taa` — 16프레임 Halton 서브픽셀 지터 누적 + Karis 휘도 가중치.
   - `dlaa`, `dlss-quality`, `dlss-balanced`, `dlss-perf`, `dlss-ultra-perf` — 직접 x64 `_nvngx.dll` FFI 기반 <strong>NVIDIA DLSS 4 Transformer (Preset K 기본, J/L/M/default 지원)</strong>, GPU HDR NaN/Inf 정화 UAV 패스, 자동 음수 `MipLODBias` 적용.
-- <strong>인게임 보정 톤매핑 (<code>"ingame"</code>)</strong>: Unity URP 애니메이션 포스트프로세싱에 맞춰 수치 보정된 기본 톤매퍼(선명한 어두운 잉크 외곽선, 부드러운 하이라이트 롤오프, 휘도 보존 피부 채도 복원)와 함께 `"srgb"`, `"reinhard"`, `"aces"`를 지원합니다.
+- <strong>인게임 실기 GPU 포스트프로세싱 (<code>"tonemap": "ingame"</code>)</strong>: 실제 인게임 GPU `LutBuilder`(`1024×32` `R16G16B16A16_FLOAT` 컬러 그레이딩 LUT + `128×1` `t0..t7` 커브) + 6-Mip 가우시안 `Bloom` 피라미드(전경 커버리지 마스킹으로 배경 `clear_color` 가짜 발광 완벽 차단) + Custom Luminance-Ratio ACES RRT+ODT `UberPost` + IEC `linear_to_srgb` 파이프라인을 그대로 실행합니다(실기 포스트프로세싱 대비 수식 `MAE < 0.9/255`). `dump_dir`에서 포스트프로세싱 CB·커브를 자동 탐색하거나 `lighting.preset`과 동기화하며, `"ingame_legacy"`, `"srgb"`, `"reinhard"`, `"aces"`도 지원합니다.
 - **머티리얼·렌더 패스 완벽 지원**:
-  - 반투명 / 시어 알파 블렌딩 (`"alpha"` / `"premul"`) 및 `depth_write` 제어.
+  - 반투명 / 시어 알파 블렌딩 (`"alpha"` / `"premul"`), `depth_write`, `color_write`(`ColorMask 0` 스텐실 전용 PS 자동 마스킹) 제어.
   - 인버티드 헐 외곽선 패스 (`"cull": "front"`).
   - 선택적 스텐실 버퍼 및 드로우별 스텐실 테스트/기록 (`stencil_ref`, `stencil_func`, `stencil_pass`).
   - 3DMigoto CB 패치 컴퓨트 셰이더(`cb2_patch_cs`, `cs-t120` `IniParams`) GPU 실행 및 `cb2_float4_overrides` 직접 패치.
 - <strong>완전한 DDS & WIC 텍스처 로더 (<code>src/dds.rs</code>, <code>src/dx11.rs</code>)</strong>: `DX10` 및 레거시 DX9 DDS(`BC1`–`BC7`, `*_TYPELESS`, 뎁스 포맷, `TextureCube`, `TextureCubeArray`, `Texture2DArray`, 전체 밉맵 체인)와 WIC(`PNG`/`JPG`, 32px 이하 1D/LUT 스트립 밉맵 자동 보호)를 지원합니다.
-- **자유 궤도 카메라 & 리플렉션 기반 조명 제어**: 캐릭터 로컬 좌표 기준 자유 회전/줌 카메라(`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`)와 태양 방향·색상·앰비언트 필·신(sheen)·얼굴 SDF 헤드 베이시스(`head_forward`/`head_right`) 조절을 지원합니다.
+- **자유 궤도 카메라, 6종 실기 조명·LUT 프리셋 & `follow_camera`**: 캐릭터 로컬 좌표 기준 자유 회전/줌 카메라(`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), 인게임 실측 추출 환경 프리셋(`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), 카메라 회전 추적 조명(`"follow_camera": true`), 그리고 태양 방향·색상·`char_grade`·`ramp_day`·`shadow_lift`·`ambient_fill`·신(sheen)·얼굴 SDF 헤드 베이시스(`head_forward`/`head_right`) 정밀 제어를 지원합니다.
 
 ---
 
@@ -43,12 +43,14 @@
 
 | 항목 | 권장 값 | 설명 |
 | --- | --- | --- |
-| `tonemap` | `"ingame"` *(기본값)* | 인게임 Unity URP 대비·어두운 외곽선·피부 채도를 재현합니다. 일반 검수에서 `"srgb"`는 외곽선이 회색으로 들뜨므로 비권장합니다. |
-| `exposure` | `1.0` *(기본값)* | `"ingame"` 톤매퍼에 보정된 기본 노출값입니다. |
+| `tonemap` | `"ingame"` *(기본값)* | 실제 GPU `LutBuilder` + 6-Mip `Bloom` + Custom Luminance-Ratio ACES `UberPost` + sRGB 파이프라인을 실행해 인게임 색감·채도를 1:1 재현합니다. |
+| `exposure` / `bloom` | `1.0` / `"auto"` *(기본값)* | `"bloom"`은 `"auto"`(`1.0x`), `"off"`, 또는 배율 실수(`0.0..=4.0`)를 받으며 배경 `clear_color`는 블룸 발광에서 자동 제외됩니다. |
 | `aa` | `"ssaa4x"` *(정밀 QA)* / `"dlaa"` *(프리뷰)* | `"ssaa4x"`는 블러 없이 미세한 선·패턴을 검증하기 최적이며, `"dlaa"`(`Preset K`)로 DLSS 4 Transformer 결과를 확인할 수 있습니다. |
-| `shadow_mode` / `shadow_cmp` | `"lit"` / `"le"` *(기본값)* | 비교 방향(`le`/`ge`)에 연동된 완전 점등 섀도우 맵을 자동 바인딩합니다. |
-| `lighting.ambient_fill` | `0.26`–`0.36` | 셀 셰이딩 대비를 유지하면서 음영부 디테일을 확보합니다. |
-| `lighting.sheen_intensity` / `sheen_power` | `0.04`–`0.05` / `5.5`–`6.0` | Body/Sheer 셰이더의 상단·후면 림 광택 균형 범위입니다. |
+| `shadow_mode` / `shadow_cmp` | `"lit"` *(또는 `"auto"`)* / `"le"` | `"lit"`은 완전 점등 섀도우 맵을 바인딩하며, `"auto"`는 정점 교체나 조명 회전이 없을 때 `"dump"` 3D 그림자를 보존하고 변경 시 `"lit"`으로 자동 전환합니다. |
+| `lighting.preset` | `"dump"` / `"day"` / `"night"` / `"menu"` / `"dorm"` / `"indoor"` / `"party"` | 캐릭터 `cb0` 조명, 주/야간 툰 램프 행(`ramp_day`), 포스트프로세싱 `LutBuilder`·`Bloom` 상수를 해당 실기 환경에 일괄 동기화합니다. |
+| `lighting.follow_camera` | `false` *(기본값)* / `true` | 360° 다각도 검수 시 `true`로 두면 `camera.yaw_deg`를 따라 조명이 회전해 후면 역광 암전을 방지합니다. |
+| `lighting.ambient_fill` | `0.548` *(인게임 실측값)* | Body/Sheer 셰이더의 인게임 실제 음영 필 밝기입니다(`0.45`–`0.58`). |
+| `lighting.sheen_intensity` / `sheen_power` | `0.07` / `3.0` *(인게임 실측값)* | Body/Sheer 셰이더의 인게임 실제 상단·후면 림 광택 수치입니다(`spec_rim_scale: 1.20`). |
 | 외곽선 (Outline) | 베이스 드로우 + `"cull": "front"` 페어링 | 동일 덤프의 외곽선 드로우 ID를 함께 넣고, 바디 외곽선에는 `tex_overrides`를 `0/1/2` 슬롯으로 제한하세요. |
 
 ---
@@ -58,8 +60,8 @@
 > **주의:** 게임사의 독점 셰이더 바이너리(`shaders/*.bin`)와 NVIDIA의 `nvngx_dlss.dll`은 **저작권 보호를 위해 이 저장소에 포함되지 않습니다.** 사용자가 본인의 로컬 설치 환경에서 직접 준비해야 합니다.
 
 1. <strong><code>shaders/*.bin</code> 로컬 추출</strong>:
-   - 본인의 로컬 환경에서 APMI / 3DMigoto로 `FrameAnalysis` 덤프(셰이더 바이너리 덤프 옵션 포함)를 수행하거나 로컬 `ShaderCache`에서 `<해시>-vs.bin` 및 `<해시>-ps.bin` 파일을 추출합니다.
-   - 추출한 `.bin` 파일들을 `apmi-offline-verifier.exe` 옆의 `shaders/` 폴더에 넣거나 `--shader-dir <경로>`(또는 JSON의 `"shader_dir"`)로 지정합니다.
+   - 본인의 로컬 환경에서 APMI / 3DMigoto로 `FrameAnalysis` 덤프(셰이더 바이너리 덤프 옵션 포함)를 수행하거나 로컬 `ShaderCache`에서 `<해시>-vs.bin` / `<해시>-ps.bin` (및 `<해시>-vs_regex.bin` / `<해시>-ps_regex.bin`) 파일을 추출합니다.
+   - 추출한 `.bin` 파일들을 `apmi-offline-verifier.exe` 옆의 `shaders/` 폴더에 넣거나 `--shader-dir <경로>` / `--shader-cache-dir <경로>`로 지정합니다.
 2. **(선택) NVIDIA DLSS 4 / DLAA 활성화**:
    - NVIDIA RTX GPU 및 최신 드라이버(`_nvngx.dll`)와 본인 로컬 게임 설치 폴더의 `nvngx_dlss.dll`이 필요합니다.
    - `--dlss-dir <nvngx_dlss.dll이 있는 폴더>`(또는 JSON의 `"dlss_dll_dir"`)로 지정하거나 `apmi-offline-verifier.exe` 옆에 배치하세요.
@@ -91,7 +93,9 @@ Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]
 
 Options:
   --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>
+  --bloom <auto|off|FLOAT>          (기본값: auto = 1.0x)
   --shader-dir <path>               (기본값: <exe_dir>\shaders 또는 .\shaders)
+  --shader-cache-dir <path>         (*_regex.bin 보조 ShaderCache 폴더)
   --dlss-dir <path>                 (기본값: <exe_dir> 또는 .)
   --dlss-preset <K|J|L|M|default>   (기본값: K, DLSS 4 Transformer)
   --dlss-auto-exposure <true|false> (기본값: false)
@@ -119,7 +123,8 @@ Options:
   "height": 1440,
   "tonemap": "ingame",
   "exposure": 1.0,
-  "shadow_mode": "lit",
+  "bloom": "auto",
+  "shadow_mode": "auto",
   "shadow_cmp": "le",
   "aa": "ssaa4x",
   "camera": {
@@ -130,9 +135,9 @@ Options:
     "fov_deg": 35.0
   },
   "lighting": {
-    "sun_yaw_offset_deg": 20.0,
-    "sun_pitch_deg": 30.0,
-    "ambient_fill": 0.32
+    "preset": "day",
+    "follow_camera": true,
+    "ambient_fill": 0.548
   },
   "draws": [
     {

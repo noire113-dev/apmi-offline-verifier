@@ -5,7 +5,8 @@
   "clear_color": [0.04, 0.14, 0.28, 1.0],
   "tonemap": "ingame",
   "exposure": 1.0,
-  "shadow_mode": "lit",
+  "bloom": "auto",
+  "shadow_mode": "auto",
   "shadow_cmp": "le",
   "aa": "ssaa4x",
   "camera": {
@@ -16,11 +17,11 @@
     "fov_deg": 35.0
   },
   "lighting": {
-    "sun_yaw_offset_deg": 20.0,
-    "sun_pitch_deg": 30.0,
-    "ambient_fill": 0.32,
-    "sheen_intensity": 0.045,
-    "sheen_power": 5.8
+    "preset": "day",
+    "follow_camera": true,
+    "ambient_fill": 0.548,
+    "sheen_intensity": 0.07,
+    "sheen_power": 3.0
   },
   "draws": [
     {

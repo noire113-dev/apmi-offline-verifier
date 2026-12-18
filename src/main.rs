@@ -3,26 +3,30 @@
 //! ============================================================================
 //! [IMPORTANT FOR ALL AGENTS / SCRIPTS — IN-GAME FIDELITY DEFAULTS]
 //! To match native Azur Promilia in-game look (rich anime contrast, deep dark
-//! ink outlines luma~35, warm peachy skin sat~0.22 — NOT washed-out/pale):
-//!   1. `tonemap`: ALWAYS use `"ingame"` (default, calibrated numerically against
-//!      real Azur Promilia screenshots: Unity URP black-point contrast + luma-
-//!      preserving saturation boost + soft highlight rolloff). Avoid raw `"srgb"`
-//!      (lifts dark ink outlines to gray luma~75 & washes skin to sat~0.12).
-//!   2. `exposure`: Default `1.0` (calibrated for `"ingame"`).
-//!   3. `aa`: Prefer `"ssaa4x"` (Linear HDR 4x supersampling) for razor-sharp
+//! ink outlines, natural ACES skin tones, and scene-accurate color grading):
+//!   1. `tonemap`: ALWAYS use `"ingame"` (default: executes Azur Promilia's actual
+//!      GPU `LutBuilder` 1024x32 FP16 + 6-Mip `Bloom` + Custom Luminance-Ratio ACES
+//!      `UberPost` + IEC `linear_to_srgb`, auto-discovering post-processing CBs &
+//!      curves from `dump_dir` or matching `lighting.preset`). `"ingame_legacy"`
+//!      retains the older heuristic polynomial curve for regression comparisons.
+//!   2. `exposure`: Default `1.0` (multiplies `UberPost` post-exposure).
+//!   3. `bloom`: Default `"auto"` (`1.0x` dump/preset intensity); accepts `"off"`
+//!      or a custom float scale (`0.0..=4.0`), with foreground masking so
+//!      `clear_color` never emits fake bloom or pollutes `mean_hdr`.
+//!   4. `aa`: Prefer `"ssaa4x"` (Linear HDR 4x supersampling) for razor-sharp
 //!      eyelashes, fine fabric detail, and ink outlines with zero temporal AI blur.
-//!   4. `shadow_cmp`: Default `"le"` (coupled to `lit_shadow_srv`: `65535` for
-//!      `"le"`, `0` for `"ge"` so `"shadow_mode": "lit"` is always 100% lit).
-//!   5. `lighting` (`cb0`): Reflection-driven via DXBC `SHEX` (`shex::reflect_ps`)
+//!   5. `shadow_mode`: `"lit"` (default 100% unshadowed), `"dump"` (original dump
+//!      shadow maps), or `"auto"` (`"dump"` when pose & light direction match the
+//!      dump, automatically switching to `"lit"` when geometry or light rotates).
+//!   6. `lighting` (`cb0`): Reflection-driven via DXBC `SHEX` (`shex::reflect_ps`)
 //!      across Body (`2754`), Hair (`2754` + `2758.y`), Face (`2756`), Sheer
-//!      (`2769`), and Face-HairShadow (`2701`/`2702`). Keep `ambient_fill` in
-//!      `0.26..0.36` and `sheen_intensity` in `0.04..0.05` (`sheen_power: 5.5..6.0`).
-//!   6. **In-Game Inverted-Hull Outlines (`cull: "front"`)**: Pair every
-//!      character base draw with its companion `D3D11_CULL_FRONT` outline draw
-//!      from the same FrameAnalysis dump (filter `tex_overrides` to slots
-//!      `0/1/2` on body outline draws when overriding base albedo/normal/lightmap).
-//!   7. **Translucent / Sheer Passes (`blend: "alpha"` / `"premul"`)** and
-//!      optional **Stencil Passes (`stencil_ref`, `stencil_func`, `stencil_pass`)**.
+//!      (`2769`), and Face-HairShadow (`2701`/`2702`). Supports real extracted
+//!      scene presets (`"dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`)
+//!      and `"follow_camera": true`. Real in-game defaults: `ambient_fill: 0.548`,
+//!      `sheen_intensity: 0.07`, `sheen_power: 3.0`, `spec_rim_scale: 1.20`,
+//!      `char_light_intensity: 1.30`, `char_grade: [1.0, 0.98, 1.0]`.
+//!   7. **In-Game Inverted-Hull Outlines (`cull: "front"`)** & **Translucent /
+//!      Stencil Passes (`blend: "alpha" | "premul"`, `stencil_*`)**.
 //! ============================================================================
 
 mod dds;
@@ -32,8 +36,8 @@ mod shex;
 
 use anyhow::{anyhow, bail, Context, Result};
 use dlss::{DlssPreset, DlssQuality, NgxDlssContext};
-use dx11::Dx11Renderer;
-use serde::Deserialize;
+use dx11::{Dx11Renderer, IngamePostParams};
+use serde::{de, Deserialize, Deserializer};
 use shex::PsReflection;
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -101,6 +105,7 @@ impl AaMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TonemapMode {
     Ingame,
+    IngameLegacy,
     Srgb,
     Reinhard,
     Aces,
@@ -109,11 +114,12 @@ enum TonemapMode {
 fn parse_tonemap_strict(s: &str) -> Result<TonemapMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "ingame" => Ok(TonemapMode::Ingame),
+        "ingame_legacy" | "legacy_ingame" => Ok(TonemapMode::IngameLegacy),
         "srgb" => Ok(TonemapMode::Srgb),
         "reinhard" => Ok(TonemapMode::Reinhard),
         "aces" => Ok(TonemapMode::Aces),
         other => bail!(
-            "Unknown tonemap '{}'. Expected: ingame | srgb | reinhard | aces",
+            "Unknown tonemap '{}'. Expected: ingame | ingame_legacy | srgb | reinhard | aces",
             other
         ),
     }
@@ -123,13 +129,104 @@ fn parse_tonemap_strict(s: &str) -> Result<TonemapMode> {
 enum ShadowMode {
     Lit,
     Dump,
+    Auto,
 }
 
 fn parse_shadow_mode_strict(s: &str) -> Result<ShadowMode> {
     match s.trim().to_ascii_lowercase().as_str() {
         "lit" => Ok(ShadowMode::Lit),
         "dump" => Ok(ShadowMode::Dump),
-        other => bail!("Unknown shadow_mode '{}'. Expected: lit | dump", other),
+        "auto" => Ok(ShadowMode::Auto),
+        other => bail!("Unknown shadow_mode '{}'. Expected: lit | dump | auto", other),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightingPreset {
+    Dump,
+    Day,
+    Night,
+    Menu,
+    Dorm,
+    Indoor,
+    Party,
+}
+
+fn parse_lighting_preset_strict(s: &str) -> Result<LightingPreset> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "dump" | "native" => Ok(LightingPreset::Dump),
+        "day" | "overworld" | "world" => Ok(LightingPreset::Day),
+        "night" => Ok(LightingPreset::Night),
+        "menu" | "character_menu" => Ok(LightingPreset::Menu),
+        "dorm" | "dormitory" => Ok(LightingPreset::Dorm),
+        "indoor" => Ok(LightingPreset::Indoor),
+        "party" | "squad" => Ok(LightingPreset::Party),
+        other => bail!(
+            "Unknown lighting.preset '{}'. Expected: dump | day | night | menu | dorm | indoor | party",
+            other
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BloomConfig(f32);
+
+impl Default for BloomConfig {
+    fn default() -> Self {
+        BloomConfig(1.0)
+    }
+}
+
+fn parse_bloom_scale_str(s: &str) -> Result<f32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "on" | "true" | "default" => Ok(1.0),
+        "off" | "none" | "false" => Ok(0.0),
+        num => {
+            let v = num.parse::<f32>().with_context(|| {
+                format!("Unknown bloom value '{}' (expected auto | off | <float >= 0>)", s)
+            })?;
+            if !v.is_finite() || v < 0.0 {
+                bail!("Invalid bloom scale {} (must be finite and >= 0)", v);
+            }
+            Ok(v)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for BloomConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BloomVisitor;
+        impl<'de> de::Visitor<'de> for BloomVisitor {
+            type Value = BloomConfig;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("\"auto\", \"off\", boolean, or non-negative float bloom scale")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<BloomConfig, E> {
+                Ok(BloomConfig(if v { 1.0 } else { 0.0 }))
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<BloomConfig, E> {
+                if !v.is_finite() || v < 0.0 {
+                    return Err(E::custom(format!("bloom scale must be finite and >= 0, got {}", v)));
+                }
+                Ok(BloomConfig(v as f32))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<BloomConfig, E> {
+                Ok(BloomConfig(v as f32))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<BloomConfig, E> {
+                if v < 0 {
+                    return Err(E::custom(format!("bloom scale must be >= 0, got {}", v)));
+                }
+                Ok(BloomConfig(v as f32))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<BloomConfig, E> {
+                parse_bloom_scale_str(v).map(BloomConfig).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(BloomVisitor)
     }
 }
 
@@ -245,7 +342,9 @@ fn parse_stencil_op_strict(s: &str) -> Result<D3D11_STENCIL_OP> {
 #[derive(Debug, Default)]
 struct CliOverrides {
     aa: Option<AaMode>,
+    bloom_scale: Option<f32>,
     shader_dir: Option<PathBuf>,
+    shader_cache_dir: Option<PathBuf>,
     dlss_dll_dir: Option<PathBuf>,
     dlss_preset: Option<DlssPreset>,
     dlss_auto_exposure: Option<bool>,
@@ -265,12 +364,26 @@ fn parse_cli() -> Result<CliOverrides> {
                 let v = args.get(i).ok_or_else(|| anyhow!("--aa requires a value"))?;
                 ov.aa = Some(AaMode::parse(v)?);
             }
+            "--bloom" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--bloom requires auto|off|<float>"))?;
+                ov.bloom_scale = Some(parse_bloom_scale_str(v)?);
+            }
             "--shader-dir" => {
                 i += 1;
                 let v = args
                     .get(i)
                     .ok_or_else(|| anyhow!("--shader-dir requires a path"))?;
                 ov.shader_dir = Some(PathBuf::from(v));
+            }
+            "--shader-cache-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--shader-cache-dir requires a path"))?;
+                ov.shader_cache_dir = Some(PathBuf::from(v));
             }
             "--dlss-dir" => {
                 i += 1;
@@ -317,7 +430,9 @@ fn parse_cli() -> Result<CliOverrides> {
                     "Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]\n\
                      Options:\n\
                        --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>\n\
+                       --bloom <auto|off|FLOAT>         (default: auto = 1.0x)\n\
                        --shader-dir <path>              (default: <exe_dir>\\shaders or .\\shaders)\n\
+                       --shader-cache-dir <path>        (optional fallback ShaderCache for *_regex.bin)\n\
                        --dlss-dir <path>                (default: <exe_dir> or .)\n\
                        --dlss-preset <K|J|L|M|default>  (default: K, DLSS 4 Transformer)\n\
                        --dlss-auto-exposure <true|false> (default: false)\n\
@@ -362,6 +477,14 @@ struct CameraSpec {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 struct LightingSpec {
+    /// Real extracted Azur Promilia environment lighting + post-processing preset:
+    /// `"dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`
+    #[serde(default)]
+    preset: Option<String>,
+    /// When `true` and `camera` is active, rotates directional/key lighting with `camera.yaw_deg`
+    /// so orbiting around the character never backlights her into shadow (default `false`).
+    #[serde(default)]
+    follow_camera: Option<bool>,
     /// Rotate main directional light horizontally around Y in degrees (cb0[sun_dir_reg].xz)
     #[serde(default)]
     sun_yaw_offset_deg: Option<f32>,
@@ -374,22 +497,31 @@ struct LightingSpec {
     /// Character light tint RGB (cb0[base+1].xyz; also enables cb0[base].z = 1.0 daylight gate)
     #[serde(default)]
     char_light_color: Option<[f32; 3]>,
-    /// Character light intensity multiplier (cb0[base+2].z)
+    /// Character shadow lift (`cb0[base+1].w`: `0.0` Day/Menu, `0.4` Dorm, `0.2` Night)
+    #[serde(default)]
+    shadow_lift: Option<f32>,
+    /// Toon Ramp row selector (`cb0[base+2].y`: `1.0` Day/Menu/Dorm/Party vs `0.0` Night/Indoor)
+    #[serde(default)]
+    ramp_day: Option<f32>,
+    /// Character light intensity multiplier (cb0[base+2].z, real in-game value `1.30`)
     #[serde(default)]
     char_light_intensity: Option<f32>,
-    /// Shadow/ambient color grade tint RGB (cb0[base+2].w, cb0[base+3].xy)
+    /// Character pre-post grading `[saturation, contrast, brightness]` (`cb0[base+2].w, cb0[base+3].xy`, real in-game `[1.0, 0.98, 1.0]`)
+    #[serde(default)]
+    char_grade: Option<[f32; 3]>,
+    /// Pure RGB character tint multiplier (`cb0[base+82].x = 1, cb0[base+84].x = 1, cb0[base+83].xyz = [r,g,b]`)
     #[serde(default)]
     ambient_tint: Option<[f32; 3]>,
-    /// Ambient / shadow fill brightness scale (cb0[base+7].z on body/sheer shaders)
+    /// Ambient / shadow fill brightness scale (cb0[base+7].z on body/sheer shaders, real in-game `0.548`)
     #[serde(default)]
     ambient_fill: Option<f32>,
-    /// Specular / Fresnel highlight strength scale (cb0[base+3].w on body/sheer shaders)
+    /// Specular / Fresnel highlight strength scale (cb0[base+3].w on body/sheer shaders, real in-game `1.20`)
     #[serde(default)]
     spec_rim_scale: Option<f32>,
-    /// Top/back skin sheen intensity (cb0[base+5].x on body/sheer shaders)
+    /// Top/back skin sheen intensity (cb0[base+5].x on body/sheer shaders, real in-game `0.07`)
     #[serde(default)]
     sheen_intensity: Option<f32>,
-    /// Top/back skin sheen tightness exponent (cb0[base+4].w on body/sheer shaders)
+    /// Top/back skin sheen tightness exponent (cb0[base+4].w on body/sheer shaders, real in-game `3.0`)
     #[serde(default)]
     sheen_power: Option<f32>,
     /// World-space head forward unit vector for Face SDF shadow (cb0[2703].xyz, gated on uses_head_basis)
@@ -456,6 +588,8 @@ struct DrawSpec {
     #[serde(default)]
     blend: Option<String>, // "none" | "alpha" | "premul"
     #[serde(default)]
+    color_write: Option<bool>,
+    #[serde(default)]
     depth_write: Option<bool>,
     #[serde(default)]
     stencil_ref: Option<u32>,
@@ -469,6 +603,8 @@ struct DrawSpec {
 struct SceneSpec {
     #[serde(default)]
     shader_dir: Option<String>,
+    #[serde(default)]
+    shader_cache_dir: Option<String>,
     #[serde(default = "default_w")]
     width: u32,
     #[serde(default = "default_h")]
@@ -476,11 +612,13 @@ struct SceneSpec {
     #[serde(default = "default_clear")]
     clear_color: [f32; 4],
     #[serde(default = "default_tonemap")]
-    tonemap: String, // "ingame" | "srgb" | "reinhard" | "aces"
+    tonemap: String, // "ingame" | "ingame_legacy" | "srgb" | "reinhard" | "aces"
     #[serde(default = "default_exposure")]
     exposure: f32,
+    #[serde(default)]
+    bloom: Option<BloomConfig>, // "auto" | "off" | <float>
     #[serde(default = "default_shadow_mode")]
-    shadow_mode: String, // "lit" | "dump"
+    shadow_mode: String, // "lit" | "dump" | "auto"
     #[serde(default = "default_shadow_cmp")]
     shadow_cmp: String, // "le" | "ge"
     #[serde(default)]
@@ -1188,10 +1326,49 @@ fn patch_cb0_camera(
     Ok(write_f32_vec(&cb0))
 }
 
+fn extract_char_basis_from_cb1(cb1_bytes: &[u8]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let cb1 = read_f32_vec(cb1_bytes);
+    if cb1.len() >= 16 {
+        let m = |col: usize, row: usize| cb1[col * 4 + row];
+        let r = [m(0, 0), m(0, 1), m(0, 2)];
+        let u = [m(1, 0), m(1, 1), m(1, 2)];
+        let f = [m(2, 0), m(2, 1), m(2, 2)];
+        if dot3(r, r) > 1e-8 && dot3(u, u) > 1e-8 && dot3(f, f) > 1e-8 {
+            return (norm3(r), norm3(u), norm3(f));
+        }
+    }
+    ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])
+}
+
+fn local_dir_to_world(local_ruf: [f32; 3], right: [f32; 3], up: [f32; 3], fwd: [f32; 3]) -> [f32; 3] {
+    norm3([
+        right[0] * local_ruf[0] + up[0] * local_ruf[1] + fwd[0] * local_ruf[2],
+        right[1] * local_ruf[0] + up[1] * local_ruf[1] + fwd[1] * local_ruf[2],
+        right[2] * local_ruf[0] + up[2] * local_ruf[1] + fwd[2] * local_ruf[2],
+    ])
+}
+
+fn rotate_local_ruf_yaw(local_ruf: [f32; 3], yaw_deg: f32) -> [f32; 3] {
+    // At yaw_deg = 0 camera is along +F; at yaw_deg = +90 camera is along +R:
+    // dir_to_cam_horiz = F * cos(yaw) + R * sin(yaw), cam_right_horiz = R * cos(yaw) - F * sin(yaw)
+    let a = yaw_deg.to_radians();
+    let (cy, sy) = (a.cos(), a.sin());
+    let r = local_ruf[0] * cy + local_ruf[2] * sy;
+    let f = -local_ruf[0] * sy + local_ruf[2] * cy;
+    [r, local_ruf[1], f]
+}
+
 /// Patch real Azur Promilia pixel shader lighting registers directly in `ps-cb0`,
 /// driven by exact DXBC `SHEX` shader reflection (`PsReflection`) across Body,
 /// Outfit, Hair, Face, Eye, Brow, Sheer/Transparent, Outline, and Face-HairShadow.
-fn patch_cb0_lighting(cb0_bytes: &[u8], light: &LightingSpec, refl: &PsReflection) -> Vec<u8> {
+fn patch_cb0_lighting(
+    cb0_bytes: &[u8],
+    cb1_bytes: &[u8],
+    cam: Option<&CameraSpec>,
+    light: &LightingSpec,
+    preset: Option<LightingPreset>,
+    refl: &PsReflection,
+) -> Vec<u8> {
     let mut cb0 = read_f32_vec(cb0_bytes);
     let set_comp = |buf: &mut [f32], reg: usize, comp: usize, val: f32| {
         let idx = reg * 4 + comp;
@@ -1203,6 +1380,206 @@ fn patch_cb0_lighting(cb0_bytes: &[u8], light: &LightingSpec, refl: &PsReflectio
         buf.get(reg * 4 + comp).copied()
     };
 
+    let (char_right, char_up, char_fwd) = extract_char_basis_from_cb1(cb1_bytes);
+    let follow_cam_yaw = if light.follow_camera.unwrap_or(false) {
+        cam.map(|c| c.yaw_deg)
+    } else {
+        None
+    };
+
+    // 1. Apply real extracted scene preset (`day | night | menu | dorm | indoor | party`)
+    if let Some(p) = preset.filter(|&p| p != LightingPreset::Dump) {
+        // Preset values extracted directly from Azur Promilia FrameAnalysis captures:
+        // (sun_local_ruf, sun_color_rgba, daylight_gate, char_light_rgb, shadow_lift, ramp_day,
+        //  rim_local_ruf, custom_tint_gate, custom_tint_rgb)
+        let (
+            mut sun_ruf,
+            sun_col,
+            daylight_gate,
+            char_col,
+            shadow_lift,
+            ramp_day,
+            mut rim_ruf,
+            tint_gate,
+            tint_rgb,
+        ): (
+            [f32; 3],
+            [f32; 4],
+            f32,
+            [f32; 3],
+            f32,
+            f32,
+            [f32; 3],
+            f32,
+            [f32; 3],
+        ) = match p {
+            LightingPreset::Day | LightingPreset::Dump => (
+                [0.3200, 0.7455, 0.5844],
+                [1.78001, 1.32796, 1.07647, 2.0],
+                1.0,
+                [1.0, 0.77255, 0.64314],
+                0.0,
+                1.0,
+                [0.0, 0.0, 0.0],
+                0.0,
+                [0.0, 0.0, 0.0],
+            ),
+            LightingPreset::Night => (
+                [0.3500, 0.5736, 0.7406],
+                [0.46613, 0.68056, 1.20762, 2.0],
+                1.0,
+                [0.40005, 0.56002, 0.99997],
+                0.2,
+                0.0,
+                [-0.7050, 0.0780, 0.7049],
+                0.0,
+                [0.0, 0.0, 0.0],
+            ),
+            LightingPreset::Menu => (
+                [0.0, 0.95372, 0.30071],
+                [1.0, 1.0, 1.0, 1.0],
+                0.0,
+                [0.34118, 0.50588, 0.74902],
+                0.0,
+                1.0,
+                [0.55750, 0.26741, 0.78593],
+                0.0,
+                [0.02, 0.02, 0.02],
+            ),
+            LightingPreset::Dorm => (
+                [0.5500, 0.32708, 0.7685],
+                [3.06894, 2.63322, 2.27625, 1.8],
+                1.0,
+                [1.0, 0.93736, 0.90000],
+                0.4,
+                1.0,
+                [-0.28156, 0.49062, 0.82463],
+                0.0,
+                [0.85, 0.85, 0.85],
+            ),
+            LightingPreset::Indoor => (
+                [-0.4500, 0.74932, 0.4860],
+                [0.55, 0.68, 0.95, 1.0],
+                0.0,
+                [0.34118, 0.50588, 0.74902],
+                0.0,
+                0.0,
+                [-0.98163, 0.07797, -0.17414],
+                0.0,
+                [0.0, 0.0, 0.0],
+            ),
+            LightingPreset::Party => (
+                [0.4628, 0.5000, 0.7320],
+                [2.77622, 2.54033, 2.32632, 2.9],
+                0.0,
+                [0.99999, 0.82451, 0.72600],
+                0.0,
+                1.0,
+                [0.0221, 0.42262, 0.9060],
+                0.0,
+                [1.0, 1.0, 1.0],
+            ),
+        };
+
+        if let Some(cam_yaw) = follow_cam_yaw {
+            sun_ruf = rotate_local_ruf_yaw(sun_ruf, cam_yaw);
+            if dot3(rim_ruf, rim_ruf) > 1e-6 {
+                rim_ruf = rotate_local_ruf_yaw(rim_ruf, cam_yaw);
+            }
+        }
+
+        let sun_w = local_dir_to_world(sun_ruf, char_right, char_up, char_fwd);
+        if let Some(sun_reg) = refl.sun_dir_reg {
+            set_comp(&mut cb0, sun_reg, 0, sun_w[0]);
+            set_comp(&mut cb0, sun_reg, 1, sun_w[1]);
+            set_comp(&mut cb0, sun_reg, 2, sun_w[2]);
+        }
+        if let Some(col_reg) = refl.sun_color_reg {
+            set_comp(&mut cb0, col_reg, 0, sun_col[0]);
+            set_comp(&mut cb0, col_reg, 1, sun_col[1]);
+            set_comp(&mut cb0, col_reg, 2, sun_col[2]);
+            set_comp(&mut cb0, col_reg, 3, sun_col[3]);
+        }
+        if let Some((clamp_reg, clamp_comp)) = refl.pitch_clamp_reg {
+            set_comp(&mut cb0, clamp_reg, clamp_comp, 0.45);
+        }
+
+        if let Some(base) = refl.light_base {
+            set_comp(&mut cb0, base, 2, daylight_gate);
+            set_comp(&mut cb0, base + 1, 0, char_col[0]);
+            set_comp(&mut cb0, base + 1, 1, char_col[1]);
+            set_comp(&mut cb0, base + 1, 2, char_col[2]);
+            set_comp(&mut cb0, base + 1, 3, shadow_lift);
+            set_comp(&mut cb0, base + 2, 0, 0.0);
+            set_comp(&mut cb0, base + 2, 1, ramp_day);
+            set_comp(&mut cb0, base + 2, 2, 1.30);
+            // char_grade = [Saturation 1.0, Contrast 0.98, Brightness 1.0]
+            set_comp(&mut cb0, base + 2, 3, 1.0);
+            set_comp(&mut cb0, base + 3, 0, 0.98);
+            set_comp(&mut cb0, base + 3, 1, 1.0);
+            // Zero stale additional point/spot lights from original dump ps-cb1 when switching preset
+            if refl.has_body_sheen_slots {
+                set_comp(&mut cb0, base + 3, 2, 0.0);
+                set_comp(&mut cb0, base + 3, 3, 1.20);
+                set_comp(&mut cb0, base + 4, 3, 3.0);
+                set_comp(&mut cb0, base + 5, 0, 0.07);
+                set_comp(&mut cb0, base + 7, 2, 0.548);
+            }
+            // Custom key/rim/tint block (base + 80..84)
+            set_comp(&mut cb0, base + 80, 2, 0.0);
+            if dot3(rim_ruf, rim_ruf) > 1e-6 {
+                let rim_w = local_dir_to_world(rim_ruf, char_right, char_up, char_fwd);
+                set_comp(&mut cb0, base + 81, 0, rim_w[0]);
+                set_comp(&mut cb0, base + 81, 1, rim_w[1]);
+                set_comp(&mut cb0, base + 81, 2, rim_w[2]);
+            }
+            set_comp(&mut cb0, base + 82, 0, tint_gate);
+            set_comp(&mut cb0, base + 83, 0, tint_rgb[0]);
+            set_comp(&mut cb0, base + 83, 1, tint_rgb[1]);
+            set_comp(&mut cb0, base + 83, 2, tint_rgb[2]);
+        }
+    } else if let Some(cam_yaw) = follow_cam_yaw {
+        // 1b. `follow_camera: true` with dump-native lighting (`preset` omitted or `"dump"`):
+        // Rotate dump sun_dir (flipping backlit dumps to front-lit at yaw=0) + custom rim dir with camera yaw!
+        if let Some(sun_reg) = refl.sun_dir_reg {
+            if sun_reg * 4 + 2 < cb0.len() {
+                let sw = [cb0[sun_reg * 4], cb0[sun_reg * 4 + 1], cb0[sun_reg * 4 + 2]];
+                let mut r_loc = dot3(sw, char_right);
+                let u_loc = dot3(sw, char_up);
+                let mut f_loc = dot3(sw, char_fwd);
+                if f_loc < 0.05 {
+                    // Dump was backlit relative to character front; mirror horizontal light to front so camera isn't in shadow
+                    f_loc = f_loc.abs().max(0.35);
+                    r_loc = -r_loc;
+                }
+                let rot_ruf = rotate_local_ruf_yaw([r_loc, u_loc, f_loc], cam_yaw);
+                let nw = local_dir_to_world(rot_ruf, char_right, char_up, char_fwd);
+                cb0[sun_reg * 4] = nw[0];
+                cb0[sun_reg * 4 + 1] = nw[1];
+                cb0[sun_reg * 4 + 2] = nw[2];
+            }
+        }
+        if let Some(base) = refl.light_base {
+            let rim_reg = base + 81;
+            if rim_reg * 4 + 2 < cb0.len() {
+                let rw = [cb0[rim_reg * 4], cb0[rim_reg * 4 + 1], cb0[rim_reg * 4 + 2]];
+                if dot3(rw, rw) > 1e-6 {
+                    let ruf = [dot3(rw, char_right), dot3(rw, char_up), dot3(rw, char_fwd)];
+                    let nw = local_dir_to_world(
+                        rotate_local_ruf_yaw(ruf, cam_yaw),
+                        char_right,
+                        char_up,
+                        char_fwd,
+                    );
+                    cb0[rim_reg * 4] = nw[0];
+                    cb0[rim_reg * 4 + 1] = nw[1];
+                    cb0[rim_reg * 4 + 2] = nw[2];
+                }
+            }
+        }
+    }
+
+    // 2. Explicit directional sun yaw / pitch overrides
     if light.sun_yaw_offset_deg.is_some() || light.sun_pitch_deg.is_some() {
         if let Some(sun_reg) = refl.sun_dir_reg {
             if sun_reg * 4 + 2 < cb0.len() {
@@ -1226,8 +1603,8 @@ fn patch_cb0_lighting(cb0_bytes: &[u8], light: &LightingSpec, refl: &PsReflectio
                         sx = (sx / horiz) * cp;
                         sz = (sz / horiz) * cp;
                     } else {
-                        sx = 0.0;
-                        sz = -cp;
+                        sx = char_fwd[0] * cp;
+                        sz = char_fwd[2] * cp;
                     }
                     sy = sp;
                     if let Some((clamp_reg, clamp_comp)) = refl.pitch_clamp_reg {
@@ -1259,6 +1636,20 @@ fn patch_cb0_lighting(cb0_bytes: &[u8], light: &LightingSpec, refl: &PsReflectio
     // Write Face SDF HeadForward/HeadRight (cb0[2703..2704]) ONLY when PS actually uses them in dp3
     // (never corrupt Face-HairShadow cb0[2704].x additional-light count!).
     if refl.uses_head_basis {
+        if 2704 * 4 + 2 < cb0.len() {
+            let cur_hf = [cb0[2703 * 4], cb0[2703 * 4 + 1], cb0[2703 * 4 + 2]];
+            let cur_hr = [cb0[2704 * 4], cb0[2704 * 4 + 1], cb0[2704 * 4 + 2]];
+            if dot3(cur_hf, cur_hf) < 1e-6 {
+                cb0[2703 * 4] = char_fwd[0];
+                cb0[2703 * 4 + 1] = char_fwd[1];
+                cb0[2703 * 4 + 2] = char_fwd[2];
+            }
+            if dot3(cur_hr, cur_hr) < 1e-6 {
+                cb0[2704 * 4] = -char_right[0];
+                cb0[2704 * 4 + 1] = -char_right[1];
+                cb0[2704 * 4 + 2] = -char_right[2];
+            }
+        }
         if let Some(hf) = light.head_forward {
             if 2703 * 4 + 2 < cb0.len() {
                 let d = norm3(hf);
@@ -1279,20 +1670,34 @@ fn patch_cb0_lighting(cb0_bytes: &[u8], light: &LightingSpec, refl: &PsReflectio
 
     if let Some(base) = refl.light_base {
         if let Some([r, g, b]) = light.char_light_color {
-            // Enable daylight character-light gate (cb0[base].z = 1.0) so night dumps
+            // Enable daylight character-light gate (cb0[base].z = 1.0) so non-day dumps
             // honor cb0[base+1].xyz instead of falling back to cb0[2700].xyz!
             set_comp(&mut cb0, base, 2, 1.0);
             set_comp(&mut cb0, base + 1, 0, r);
             set_comp(&mut cb0, base + 1, 1, g);
             set_comp(&mut cb0, base + 1, 2, b);
         }
+        if let Some(lift) = light.shadow_lift {
+            set_comp(&mut cb0, base + 1, 3, lift);
+        }
+        if let Some(ramp) = light.ramp_day {
+            set_comp(&mut cb0, base + 2, 1, ramp.clamp(0.0, 1.0));
+        }
         if let Some(inten) = light.char_light_intensity {
             set_comp(&mut cb0, base + 2, 2, inten);
         }
+        if let Some([sat, con, brt]) = light.char_grade {
+            set_comp(&mut cb0, base + 2, 3, sat);
+            set_comp(&mut cb0, base + 3, 0, con);
+            set_comp(&mut cb0, base + 3, 1, brt);
+        }
+        // Pure RGB character tint via cb0[base+82..84] (never corrupts char_grade [sat, contrast, brightness]!)
         if let Some([r, g, b]) = light.ambient_tint {
-            set_comp(&mut cb0, base + 2, 3, r);
-            set_comp(&mut cb0, base + 3, 0, g);
-            set_comp(&mut cb0, base + 3, 1, b);
+            set_comp(&mut cb0, base + 82, 0, 1.0);
+            set_comp(&mut cb0, base + 84, 0, 1.0);
+            set_comp(&mut cb0, base + 83, 0, r);
+            set_comp(&mut cb0, base + 83, 1, g);
+            set_comp(&mut cb0, base + 83, 2, b);
         }
         // Body & Sheer relative sheen / spec-rim / ambient-fill slots
         if refl.has_body_sheen_slots {
@@ -1385,15 +1790,310 @@ fn linear_to_srgb_f32(x: f32) -> f32 {
     }
 }
 
+const MENU_INDOOR_MASTER_CURVE: [f32; 128] = [
+    0.00030, 0.00700, 0.01681, 0.02315, 0.03071, 0.03955, 0.04817, 0.05613,
+    0.06301, 0.07036, 0.08022, 0.08866, 0.09531, 0.10462, 0.11444, 0.12214,
+    0.13014, 0.13843, 0.14703, 0.15593, 0.16513, 0.17144, 0.18116, 0.19120,
+    0.19807, 0.20508, 0.21586, 0.22697, 0.23455, 0.24228, 0.25016, 0.25818,
+    0.26636, 0.27468, 0.28744, 0.29614, 0.30499, 0.31399, 0.32314, 0.32778,
+    0.33716, 0.34670, 0.36131, 0.36625, 0.37124, 0.38133, 0.39157, 0.40198,
+    0.40724, 0.41789, 0.42869, 0.43415, 0.44520, 0.45079, 0.46208, 0.46778,
+    0.47932, 0.48515, 0.49693, 0.50289, 0.51492, 0.52100, 0.53328, 0.53948,
+    0.54572, 0.55834, 0.56471, 0.57112, 0.58408, 0.59062, 0.59720, 0.61050,
+    0.61721, 0.62396, 0.63760, 0.64448, 0.65141, 0.65837, 0.66539, 0.67244,
+    0.67954, 0.69387, 0.70110, 0.70838, 0.71569, 0.72306, 0.73046, 0.73791,
+    0.74540, 0.75294, 0.76052, 0.76815, 0.77582, 0.78354, 0.79130, 0.79910,
+    0.79910, 0.80695, 0.81485, 0.82279, 0.83077, 0.83077, 0.83880, 0.84687,
+    0.84687, 0.85499, 0.86316, 0.87137, 0.87137, 0.87137, 0.87962, 0.88792,
+    0.89627, 0.90466, 0.91310, 0.91310, 0.91310, 0.92158, 0.93011, 0.93869,
+    0.94731, 0.94731, 0.95597, 0.96469, 0.97345, 0.98225, 0.98225, 0.99110,
+];
+
+fn build_preset_post_params(
+    preset: LightingPreset,
+    scene_exposure: f32,
+    bloom_scale: f32,
+    flip_y: bool,
+) -> IngamePostParams {
+    let (split_sh, split_hi, use_menu_t0, uber_bloom) = match preset {
+        LightingPreset::Night => (
+            [0.451765, 0.474402, 0.501961, 0.0],
+            [0.451769, 0.482652, 0.501956, 0.0],
+            false,
+            [1.5, 1.026018, 1.001027, 0.913162],
+        ),
+        LightingPreset::Menu => (
+            [0.5, 0.5, 0.5, 0.0],
+            [0.5, 0.5, 0.5, 0.0],
+            true,
+            [1.0, 1.022429, 1.002416, 0.909967],
+        ),
+        LightingPreset::Indoor => (
+            [0.389804, 0.466454, 0.556863, 0.0],
+            [0.501961, 0.501961, 0.501961, 0.0],
+            true,
+            [1.0, 1.022429, 1.002416, 0.909967],
+        ),
+        LightingPreset::Day
+        | LightingPreset::Dump
+        | LightingPreset::Dorm
+        | LightingPreset::Party => (
+            [0.501961, 0.501961, 0.501961, 0.0],
+            [0.501961, 0.501961, 0.501961, 0.0],
+            false,
+            [1.5, 1.026018, 1.001027, 0.913162],
+        ),
+    };
+
+    let lut_cb = [
+        [32.0, 0.00048828125, 0.015625, 1.032258],
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0, 1.1, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [0.850574, 0.970420, 1.0, 0.0],
+        [1.335401, 1.335401, 1.335401, 0.0],
+        [1.176211, 1.176211, 1.176211, 0.0],
+        [0.0, 0.3, 0.55, 1.0],
+        split_sh,
+        split_hi,
+    ];
+
+    let mut curves_rgba = [[0.0f32; 4]; 128];
+    for i in 0..128 {
+        let id = (i as f32) / 128.0;
+        let t0 = if use_menu_t0 {
+            MENU_INDOOR_MASTER_CURVE[i]
+        } else {
+            id
+        };
+        curves_rgba[i] = [t0, id, id, id];
+    }
+    let curves_hsv = [[0.5f32; 4]; 128];
+
+    IngamePostParams {
+        lut_cb,
+        curves_rgba,
+        curves_hsv,
+        bloom_params: [0.86, 100.0, 0.787412, 0.393706],
+        uber_lut_params: [1.0 / 1024.0, 1.0 / 32.0, 31.0, 1.0],
+        uber_bloom_tint: uber_bloom,
+        uber_vignette_color: [0.0; 4],
+        uber_vignette_params: [0.0; 4],
+        uber_final_grade: [1.0, 0.0, 0.0, 0.0],
+        scene_exposure,
+        bloom_scale,
+        flip_y,
+    }
+}
+
+/// Auto-discover `LutBuilder` (`ps=7f19853fb5bc57e6` + `t0..t7`), `Bloom` (`ps=3561ff0f01d8a2e5`),
+/// and `UberPost` (`ps=e421195205c41396`) constant buffers and 1D curves from `dump_dir`.
+fn discover_post_from_dump(
+    dx: &Dx11Renderer,
+    dump_dir: &Path,
+    has_custom_camera: bool,
+    scene_exposure: f32,
+    bloom_scale: f32,
+    flip_y: bool,
+) -> Option<IngamePostParams> {
+    let entries = fs::read_dir(dump_dir).ok()?;
+    let mut lb_cb_path: Option<(String, PathBuf)> = None;
+    let mut ub_cb_path: Option<(String, PathBuf)> = None;
+    let mut bp_cb_path: Option<(String, PathBuf)> = None;
+    let mut lb_curves: HashMap<u32, PathBuf> = HashMap::new();
+
+    for entry in entries.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if fname.contains("ps=7f19853fb5bc57e6") {
+            if fname.contains("-ps-cb0=") && ext == "buf" {
+                if lb_cb_path.as_ref().map(|(prev, _)| fname > *prev).unwrap_or(true) {
+                    lb_cb_path = Some((fname, path));
+                }
+            } else if let Some(idx) = fname.find("-ps-t") {
+                let after = &fname[idx + 5..];
+                if let Some(eq) = after.find('=') {
+                    if let Ok(slot) = after[..eq].parse::<u32>() {
+                        if slot < 8 {
+                            insert_tex_by_priority(&mut lb_curves, slot, path, &ext);
+                        }
+                    }
+                }
+            }
+        } else if fname.contains("ps=e421195205c41396") && fname.contains("-ps-cb0=") && ext == "buf" {
+            if ub_cb_path.as_ref().map(|(prev, _)| fname > *prev).unwrap_or(true) {
+                ub_cb_path = Some((fname, path));
+            }
+        } else if (fname.contains("ps=3561ff0f01d8a2e5") || fname.contains("ps=cff43f667436dbf6"))
+            && fname.contains("-ps-cb0=")
+            && ext == "buf"
+        {
+            if bp_cb_path.as_ref().map(|(prev, _)| fname > *prev).unwrap_or(true) {
+                bp_cb_path = Some((fname, path));
+            }
+        }
+    }
+
+    let (_, lb_p) = lb_cb_path?;
+    let (_, ub_p) = ub_cb_path?;
+    let lcb = read_f32_vec(&fs::read(&lb_p).ok()?);
+    let ucb = read_f32_vec(&fs::read(&ub_p).ok()?);
+    if lcb.len() < 134 * 4 || ucb.len() < 143 * 4 {
+        return None;
+    }
+
+    let mut params = build_preset_post_params(LightingPreset::Day, scene_exposure, bloom_scale, flip_y);
+    for i in 0..16 {
+        let off = (118 + i) * 4;
+        params.lut_cb[i] = [lcb[off], lcb[off + 1], lcb[off + 2], lcb[off + 3]];
+    }
+
+    // Reset curves_rgba to pure identity before overlaying discovered dump ps-t0..t7 curves
+    for i in 0..128 {
+        let id = (i as f32) / 128.0;
+        params.curves_rgba[i] = [id, id, id, id];
+    }
+    for slot in 0..8u32 {
+        if let Some(cp) = lb_curves.get(&slot) {
+            if let Ok(c128) = dx.load_lut_curve_128(cp) {
+                for i in 0..128 {
+                    if slot < 4 {
+                        params.curves_rgba[i][slot as usize] = c128[i];
+                    } else {
+                        params.curves_hsv[i][(slot - 4) as usize] = c128[i];
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((_, bp_p)) = bp_cb_path {
+        if let Ok(bytes) = fs::read(&bp_p) {
+            let bcb = read_f32_vec(&bytes);
+            if bcb.len() >= 121 * 4 {
+                let off = 120 * 4;
+                params.bloom_params = [bcb[off], bcb[off + 1], bcb[off + 2], bcb[off + 3]];
+            }
+        }
+    }
+
+    let g4 = |v: &[f32], reg: usize| -> [f32; 4] {
+        let o = reg * 4;
+        [v[o], v[o + 1], v[o + 2], v[o + 3]]
+    };
+    params.uber_lut_params = g4(&ucb, 127);
+    params.uber_bloom_tint = g4(&ucb, 129);
+    if !has_custom_camera {
+        params.uber_vignette_color = g4(&ucb, 136);
+        params.uber_vignette_params = g4(&ucb, 137);
+    }
+    params.uber_final_grade = g4(&ucb, 142);
+    Some(params)
+}
+
+fn infer_fallback_preset_from_draws(prepared: &[PreparedDraw]) -> LightingPreset {
+    for d in prepared {
+        if let Some(ref b) = d.ps_cb0_base {
+            let f = read_f32_vec(b);
+            if f.len() >= 2762 * 4 {
+                if f[2756 * 4 + 1] < 0.5 && (f[2756 * 4 + 2] - 1.3).abs() < 0.3 {
+                    return LightingPreset::Night;
+                }
+                if f[2754 * 4 + 2] < 0.5 && (f[2756 * 4 + 2] - 1.3).abs() < 0.3 {
+                    return LightingPreset::Menu;
+                }
+                return LightingPreset::Day;
+            }
+        }
+    }
+    LightingPreset::Day
+}
+
+fn resolve_shader_bin(
+    explicit: Option<&str>,
+    shader_dir: &Path,
+    extra_cache_dir: Option<&Path>,
+    hash: &str,
+    stage: &str,
+) -> PathBuf {
+    if let Some(p) = explicit {
+        return PathBuf::from(p);
+    }
+    let std_name = format!("{}-{}.bin", hash, stage);
+    let regex_name = format!("{}-{}_regex.bin", hash, stage);
+
+    let p_std = shader_dir.join(&std_name);
+    if p_std.is_file() {
+        return p_std;
+    }
+    let p_reg = shader_dir.join(&regex_name);
+    if p_reg.is_file() {
+        return p_reg;
+    }
+    if let Some(extra) = extra_cache_dir {
+        let e_std = extra.join(&std_name);
+        if e_std.is_file() {
+            return e_std;
+        }
+        let e_reg = extra.join(&regex_name);
+        if e_reg.is_file() {
+            return e_reg;
+        }
+    }
+    p_std
+}
+
+fn resolve_effective_shadow_mode(
+    mode: ShadowMode,
+    scene: &SceneSpec,
+    preset: Option<LightingPreset>,
+) -> ShadowMode {
+    match mode {
+        ShadowMode::Lit => ShadowMode::Lit,
+        ShadowMode::Dump => ShadowMode::Dump,
+        ShadowMode::Auto => {
+            let geom_overridden = scene.draws.iter().any(|d| d.vb0_path.is_some());
+            let cam_sun_rot = scene
+                .camera
+                .as_ref()
+                .and_then(|c| c.sun_yaw_offset_deg)
+                .is_some();
+            let light_rot = match &scene.lighting {
+                Some(l) => {
+                    matches!(preset, Some(p) if p != LightingPreset::Dump)
+                        || l.follow_camera.unwrap_or(false)
+                        || l.sun_yaw_offset_deg.is_some()
+                        || l.sun_pitch_deg.is_some()
+                }
+                None => false,
+            };
+            if geom_overridden || cam_sun_rot || light_rot {
+                ShadowMode::Lit
+            } else {
+                ShadowMode::Dump
+            }
+        }
+    }
+}
+
 fn tonemap_rgb(r: f32, g: f32, b: f32, mode: TonemapMode) -> [u8; 3] {
     let r = sanitize_hdr(r);
     let g = sanitize_hdr(g);
     let b = sanitize_hdr(b);
-    if mode == TonemapMode::Ingame {
-        // Numerically calibrated to native Azur Promilia URP post-processing:
-        // 1. Toe black-point + contrast power (crushes lifted gray outline luma~75 -> crisp dark ink ~35)
-        // 2. Soft filmic highlight rolloff (preserves bright highlights without clipping)
-        // 3. Luma-preserving saturation boost (restores skin chroma 0.13 -> 0.22 without tinting whites)
+    if mode == TonemapMode::IngameLegacy || mode == TonemapMode::Ingame {
+        // Legacy heuristic polynomial + vibrance curve (`"ingame_legacy"`):
         let curve = |v: f32| -> f32 {
             let x = (v - 0.014).max(0.0) * 1.06;
             let c = x.powf(1.18);
@@ -1406,7 +2106,6 @@ fn tonemap_rgb(r: f32, g: f32, b: f32, mode: TonemapMode) -> [u8; 3] {
         let mx = sr.max(sg).max(sb);
         let mn = sr.min(sg).min(sb);
         let cur_sat = if mx > 1e-4 { (mx - mn) / mx } else { 0.0 };
-        // Vibrance curve: restores warm skin chroma (+38%) without over-saturating vivid colors (+18%)
         let sat = 1.18 + 0.24 * (1.0 - cur_sat).clamp(0.0, 1.0);
         let fr = (luma + (sr - luma) * sat).clamp(0.0, 1.0);
         let fg = (luma + (sg - luma) * sat).clamp(0.0, 1.0);
@@ -1429,7 +2128,7 @@ fn tonemap_channel(v: f32, mode: TonemapMode) -> u8 {
     let mapped = match mode {
         TonemapMode::Srgb => x.min(1.0),
         TonemapMode::Reinhard => x / (1.0 + x),
-        TonemapMode::Aces | TonemapMode::Ingame => {
+        TonemapMode::Aces | TonemapMode::Ingame | TonemapMode::IngameLegacy => {
             let a = 2.51f32;
             let b = 0.03f32;
             let c = 2.43f32;
@@ -1599,6 +2298,8 @@ fn prepare_draws(
     dx: &mut Dx11Renderer,
     scene: &SceneSpec,
     shader_dir: &Path,
+    shader_cache_dir: Option<&Path>,
+    lighting_preset: Option<LightingPreset>,
     shadow_mode: ShadowMode,
     lit_shadow_srv: &ID3D11ShaderResourceView,
     wrap_samp: &ID3D11SamplerState,
@@ -1639,12 +2340,20 @@ fn prepare_draws(
         let dump_dir = PathBuf::from(&draw.dump_dir);
         let disc = discover_draw(&dump_dir, &draw.draw_id)?;
 
-        let vs_path = draw.vs_bin.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-            shader_dir.join(format!("{}-vs.bin", disc.vs_hash))
-        });
-        let ps_path = draw.ps_bin.as_ref().map(PathBuf::from).unwrap_or_else(|| {
-            shader_dir.join(format!("{}-ps.bin", disc.ps_hash))
-        });
+        let vs_path = resolve_shader_bin(
+            draw.vs_bin.as_deref(),
+            shader_dir,
+            shader_cache_dir,
+            &disc.vs_hash,
+            "vs",
+        );
+        let ps_path = resolve_shader_bin(
+            draw.ps_bin.as_deref(),
+            shader_dir,
+            shader_cache_dir,
+            &disc.ps_hash,
+            "ps",
+        );
         let (vs, vs_code) = dx.load_vs(&vs_path)?;
         let (ps, ps_code) = dx.load_ps_with_code(&ps_path)?;
         let ps_refl = ps_refl_cache
@@ -1700,7 +2409,14 @@ fn prepare_draws(
                         .with_context(|| format!("draw {} ps-cb0 camera patch", draw.draw_id))?;
                 }
                 if let Some(ref light) = effective_lighting {
-                    b = patch_cb0_lighting(&b, light, &ps_refl);
+                    b = patch_cb0_lighting(
+                        &b,
+                        &cb1_orig,
+                        scene.camera.as_ref(),
+                        light,
+                        lighting_preset,
+                        &ps_refl,
+                    );
                 }
                 Some(b)
             }
@@ -1733,34 +2449,60 @@ fn prepare_draws(
         }
         let rs = rs.unwrap();
 
-        let blend_state = match blend_mode {
-            BlendMode::Alpha | BlendMode::Premul => {
-                let is_premul = blend_mode == BlendMode::Premul;
-                let mut bdesc = D3D11_BLEND_DESC {
-                    IndependentBlendEnable: true.into(),
-                    ..Default::default()
-                };
-                bdesc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
-                    BlendEnable: true.into(),
-                    SrcBlend: if is_premul {
-                        D3D11_BLEND_ONE
-                    } else {
-                        D3D11_BLEND_SRC_ALPHA
-                    },
-                    DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
-                    BlendOp: D3D11_BLEND_OP_ADD,
-                    SrcBlendAlpha: D3D11_BLEND_ONE,
-                    DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
-                    BlendOpAlpha: D3D11_BLEND_OP_ADD,
-                    RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
-                };
-                let mut bs = None;
-                unsafe {
-                    dx.device.CreateBlendState(&bdesc, Some(&mut bs))?;
-                }
-                bs
+        let color_write = draw
+            .color_write
+            .unwrap_or(!ps_refl.is_color_mask_zero_ps);
+
+        let blend_state = if !color_write {
+            let mut bdesc = D3D11_BLEND_DESC {
+                IndependentBlendEnable: true.into(),
+                ..Default::default()
+            };
+            bdesc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: false.into(),
+                SrcBlend: D3D11_BLEND_ONE,
+                DestBlend: D3D11_BLEND_ZERO,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_ZERO,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: 0,
+            };
+            let mut bs = None;
+            unsafe {
+                dx.device.CreateBlendState(&bdesc, Some(&mut bs))?;
             }
-            BlendMode::None => None,
+            bs
+        } else {
+            match blend_mode {
+                BlendMode::Alpha | BlendMode::Premul => {
+                    let is_premul = blend_mode == BlendMode::Premul;
+                    let mut bdesc = D3D11_BLEND_DESC {
+                        IndependentBlendEnable: true.into(),
+                        ..Default::default()
+                    };
+                    bdesc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                        BlendEnable: true.into(),
+                        SrcBlend: if is_premul {
+                            D3D11_BLEND_ONE
+                        } else {
+                            D3D11_BLEND_SRC_ALPHA
+                        },
+                        DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                        BlendOp: D3D11_BLEND_OP_ADD,
+                        SrcBlendAlpha: D3D11_BLEND_ONE,
+                        DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                        BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                        RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                    };
+                    let mut bs = None;
+                    unsafe {
+                        dx.device.CreateBlendState(&bdesc, Some(&mut bs))?;
+                    }
+                    bs
+                }
+                BlendMode::None => None,
+            }
         };
 
         let draw_uses_stencil = draw.stencil_ref.is_some()
@@ -2129,7 +2871,10 @@ unsafe fn execute_render_pass(
     jy_px: f32,
     zero_base_jitter: bool,
 ) -> Result<()> {
-    dx.ctx.ClearRenderTargetView(rtv0, clear_color);
+    // Clear RGB to `scene.clear_color` and Alpha to `0.0` so untouched background pixels carry
+    // exact zero alpha coverage (ensuring clean foreground masking for Bloom & `mean_hdr`!).
+    let rtv_clear = [clear_color[0], clear_color[1], clear_color[2], 0.0];
+    dx.ctx.ClearRenderTargetView(rtv0, &rtv_clear);
     let clear_flags = if clear_stencil {
         (D3D11_CLEAR_DEPTH.0 | D3D11_CLEAR_STENCIL.0) as u32
     } else {
@@ -2215,13 +2960,14 @@ unsafe fn execute_render_pass(
     Ok(())
 }
 
-/// Read back an `R16G16B16A16_FLOAT` texture into a flat sanitized `[f32; 3]` RGB HDR buffer (row-major).
-unsafe fn readback_hdr_rgb(
+/// Read back an `R16G16B16A16_FLOAT` texture into a flat sanitized `[r, g, b, fg_cov]` HDR buffer (row-major).
+unsafe fn readback_hdr_rgba(
     dx: &Dx11Renderer,
     tex: &ID3D11Texture2D,
     w: u32,
     h: u32,
-) -> Result<Vec<[f32; 3]>> {
+    clear_color: &[f32; 4],
+) -> Result<Vec<[f32; 4]>> {
     let stg_desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -2246,30 +2992,34 @@ unsafe fn readback_hdr_rgb(
     let row_bytes = mapped.RowPitch as usize;
     let ptr = mapped.pData as *const u8;
 
-    let mut out = vec![[0.0f32; 3]; (w as usize) * (h as usize)];
+    let mut out = vec![[0.0f32; 4]; (w as usize) * (h as usize)];
     for y in 0..h {
         let row_ptr = ptr.add((y as usize) * row_bytes) as *const u16;
         let dst_row = (y as usize) * (w as usize);
         for x in 0..w {
             let p = row_ptr.add((x as usize) * 4);
-            out[dst_row + x as usize] = [
-                sanitize_hdr(f16_to_f32(*p)),
-                sanitize_hdr(f16_to_f32(*p.add(1))),
-                sanitize_hdr(f16_to_f32(*p.add(2))),
-            ];
+            let r = sanitize_hdr(f16_to_f32(*p));
+            let g = sanitize_hdr(f16_to_f32(*p.add(1)));
+            let b = sanitize_hdr(f16_to_f32(*p.add(2)));
+            let a = sanitize_hdr(f16_to_f32(*p.add(3)));
+            let is_fg = a > 1e-3
+                || (r - clear_color[0]).abs() >= 2e-3
+                || (g - clear_color[1]).abs() >= 2e-3
+                || (b - clear_color[2]).abs() >= 2e-3;
+            out[dst_row + x as usize] = [r, g, b, if is_fg { 1.0 } else { 0.0 }];
         }
     }
     dx.ctx.Unmap(&stg, 0);
     Ok(out)
 }
 
-fn downsample_box_linear(src: &[[f32; 3]], out_w: u32, out_h: u32, scale: u32) -> Vec<[f32; 3]> {
+fn downsample_box_linear(src: &[[f32; 4]], out_w: u32, out_h: u32, scale: u32) -> Vec<[f32; 4]> {
     let src_w = (out_w as usize) * (scale as usize);
     let inv = 1.0f32 / ((scale * scale) as f32);
-    let mut dst = vec![[0.0f32; 3]; (out_w as usize) * (out_h as usize)];
+    let mut dst = vec![[0.0f32; 4]; (out_w as usize) * (out_h as usize)];
     for y in 0..out_h as usize {
         for x in 0..out_w as usize {
-            let mut acc = [0.0f32; 3];
+            let mut acc = [0.0f32; 4];
             for sy in 0..scale as usize {
                 let row = (y * (scale as usize) + sy) * src_w + x * (scale as usize);
                 for sx in 0..scale as usize {
@@ -2277,9 +3027,11 @@ fn downsample_box_linear(src: &[[f32; 3]], out_w: u32, out_h: u32, scale: u32) -
                     acc[0] += sanitize_hdr(c[0]);
                     acc[1] += sanitize_hdr(c[1]);
                     acc[2] += sanitize_hdr(c[2]);
+                    acc[3] += sanitize_hdr(c[3]).min(1.0);
                 }
             }
-            dst[y * (out_w as usize) + x] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+            dst[y * (out_w as usize) + x] =
+                [acc[0] * inv, acc[1] * inv, acc[2] * inv, acc[3] * inv];
         }
     }
     dst
@@ -2319,8 +3071,20 @@ fn render_scene(
         bail!("Invalid exposure {} (must be finite and >= 0)", scene.exposure);
     }
     let tonemap_mode = parse_tonemap_strict(&scene.tonemap)?;
-    let shadow_mode = parse_shadow_mode_strict(&scene.shadow_mode)?;
+    let requested_shadow_mode = parse_shadow_mode_strict(&scene.shadow_mode)?;
     let shadow_cmp = parse_shadow_cmp_strict(&scene.shadow_cmp)?;
+    let lighting_preset = match scene.lighting.as_ref().and_then(|l| l.preset.as_deref()) {
+        Some(s) if !s.trim().is_empty() => Some(parse_lighting_preset_strict(s)?),
+        _ => None,
+    };
+    let shadow_mode = resolve_effective_shadow_mode(requested_shadow_mode, scene, lighting_preset);
+    let bloom_scale = cli
+        .bloom_scale
+        .or_else(|| scene.bloom.map(|b| b.0))
+        .unwrap_or(1.0);
+    if !bloom_scale.is_finite() || bloom_scale < 0.0 {
+        bail!("Invalid bloom scale {} (must be finite and >= 0)", bloom_scale);
+    }
 
     let shader_dir = cli
         .shader_dir
@@ -2334,6 +3098,23 @@ fn render_scene(
                 .map(PathBuf::from)
         })
         .unwrap_or_else(default_shader_dir);
+
+    let shader_cache_dir = cli
+        .shader_cache_dir
+        .clone()
+        .or_else(|| {
+            scene
+                .shader_cache_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            std::env::var_os("APMI_SHADER_CACHE_DIR")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
 
     let aa_mode = match cli.aa {
         Some(m) => m,
@@ -2532,6 +3313,8 @@ fn render_scene(
             dx,
             scene,
             &shader_dir,
+            shader_cache_dir.as_deref(),
+            lighting_preset,
             shadow_mode,
             &lit_shadow_srv,
             &wrap_samp,
@@ -2544,9 +3327,9 @@ fn render_scene(
         let empty_ps_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_ps_srvs];
         let empty_vs_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_vs_srvs];
 
-        // Execute selected AA pipeline to produce final Linear HDR RGB at (out_w, out_h).
+        // Execute selected AA pipeline to produce final Linear HDR + foreground coverage at (out_w, out_h).
         // L23: Pass `zero_base_jitter = true` consistently across ALL modes so `ssaa4x` matches `taa`/`dlaa`.
-        let final_hdr: Vec<[f32; 3]> = match aa_mode {
+        let final_hdr: Vec<[f32; 4]> = match aa_mode {
             AaMode::None => {
                 execute_render_pass(
                     dx,
@@ -2563,7 +3346,7 @@ fn render_scene(
                     0.0,
                     true,
                 )?;
-                readback_hdr_rgb(dx, &rt0_tex, render_w, render_h)?
+                readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?
             }
             AaMode::Ssaa2x | AaMode::Ssaa4x => {
                 let scale = if aa_mode == AaMode::Ssaa4x { 4 } else { 2 };
@@ -2582,12 +3365,13 @@ fn render_scene(
                     0.0,
                     true,
                 )?;
-                let hi = readback_hdr_rgb(dx, &rt0_tex, render_w, render_h)?;
+                let hi = readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?;
                 downsample_box_linear(&hi, out_w, out_h, scale)
             }
             AaMode::Taa => {
                 let n = temporal_frames;
                 let mut accum = vec![[0.0f64; 3]; (out_w as usize) * (out_h as usize)];
+                let mut cov_sum = vec![0.0f64; (out_w as usize) * (out_h as usize)];
                 let mut w_sum = vec![0.0f64; (out_w as usize) * (out_h as usize)];
                 for f in 0..n {
                     let jx = halton(f + 1, 2) - 0.5;
@@ -2607,7 +3391,8 @@ fn render_scene(
                         jy,
                         true,
                     )?;
-                    let frame = readback_hdr_rgb(dx, &rt0_tex, render_w, render_h)?;
+                    let frame =
+                        readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?;
                     // Karis luminance weighting on sanitized non-negative finite HDR
                     for (i, c) in frame.iter().enumerate() {
                         let r = sanitize_hdr(c[0]) as f64;
@@ -2618,15 +3403,23 @@ fn render_scene(
                         accum[i][0] += r * kw;
                         accum[i][1] += g * kw;
                         accum[i][2] += b * kw;
+                        cov_sum[i] += (c[3].clamp(0.0, 1.0)) as f64;
                         w_sum[i] += kw;
                     }
                 }
+                let inv_n = 1.0 / (n as f64);
                 accum
                     .into_iter()
                     .zip(w_sum)
-                    .map(|(a, ws)| {
+                    .zip(cov_sum)
+                    .map(|((a, ws), cs)| {
                         let inv = if ws > 1e-12 { 1.0 / ws } else { 0.0 };
-                        [(a[0] * inv) as f32, (a[1] * inv) as f32, (a[2] * inv) as f32]
+                        [
+                            (a[0] * inv) as f32,
+                            (a[1] * inv) as f32,
+                            (a[2] * inv) as f32,
+                            ((cs * inv_n) as f32).clamp(0.0, 1.0),
+                        ]
                     })
                     .collect()
             }
@@ -2731,7 +3524,7 @@ fn render_scene(
                     )?;
                 }
 
-                readback_hdr_rgb(dx, &dlss_out, out_w, out_h)?
+                readback_hdr_rgba(dx, &dlss_out, out_w, out_h, &scene.clear_color)?
             }
         };
 
@@ -2746,40 +3539,70 @@ fn render_scene(
         // keeps custom-camera PNGs upright while preserving exact backwards compatibility for `camera: None` scenes!
         let effective_flip_y = scene.flip_y_output ^ scene.camera.is_some();
 
-        let mut rgba = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
         let mut fg_count = 0u64;
         let mut fg_sum = [0.0f64; 3];
-        let clr = scene.clear_color;
-
-        for y in 0..out_h {
-            let src_y = if effective_flip_y {
-                out_h - 1 - y
-            } else {
-                y
-            };
-            let row_off = (src_y as usize) * (out_w as usize);
-            for x in 0..out_w {
-                let c = final_hdr[row_off + x as usize];
-                let r = sanitize_hdr(c[0] * scene.exposure);
-                let g = sanitize_hdr(c[1] * scene.exposure);
-                let b = sanitize_hdr(c[2] * scene.exposure);
-                let is_bg = (r - clr[0] * scene.exposure).abs() < 2e-3
-                    && (g - clr[1] * scene.exposure).abs() < 2e-3
-                    && (b - clr[2] * scene.exposure).abs() < 2e-3;
-                if !is_bg {
-                    fg_count += 1;
-                    fg_sum[0] += r as f64;
-                    fg_sum[1] += g as f64;
-                    fg_sum[2] += b as f64;
-                }
-                let o = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
-                let [tr, tg, tb] = tonemap_rgb(r, g, b, tonemap_mode);
-                rgba[o] = tr;
-                rgba[o + 1] = tg;
-                rgba[o + 2] = tb;
-                rgba[o + 3] = 255;
+        for c in &final_hdr {
+            if c[3] > 1e-3 {
+                fg_count += 1;
+                fg_sum[0] += sanitize_hdr(c[0] * scene.exposure) as f64;
+                fg_sum[1] += sanitize_hdr(c[1] * scene.exposure) as f64;
+                fg_sum[2] += sanitize_hdr(c[2] * scene.exposure) as f64;
             }
         }
+
+        let rgba = if tonemap_mode == TonemapMode::Ingame {
+            let post_params = match lighting_preset {
+                Some(p) if p != LightingPreset::Dump => {
+                    build_preset_post_params(p, scene.exposure, bloom_scale, effective_flip_y)
+                }
+                _ => scene
+                    .draws
+                    .first()
+                    .and_then(|d| {
+                        discover_post_from_dump(
+                            dx,
+                            Path::new(&d.dump_dir),
+                            scene.camera.is_some(),
+                            scene.exposure,
+                            bloom_scale,
+                            effective_flip_y,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let fallback_p = infer_fallback_preset_from_draws(&prepared);
+                        build_preset_post_params(
+                            fallback_p,
+                            scene.exposure,
+                            bloom_scale,
+                            effective_flip_y,
+                        )
+                    }),
+            };
+            dx.run_ingame_post(&final_hdr, out_w, out_h, &post_params)?
+        } else {
+            let mut buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+            for y in 0..out_h {
+                let src_y = if effective_flip_y {
+                    out_h - 1 - y
+                } else {
+                    y
+                };
+                let row_off = (src_y as usize) * (out_w as usize);
+                for x in 0..out_w {
+                    let c = final_hdr[row_off + x as usize];
+                    let r = sanitize_hdr(c[0] * scene.exposure);
+                    let g = sanitize_hdr(c[1] * scene.exposure);
+                    let b = sanitize_hdr(c[2] * scene.exposure);
+                    let o = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
+                    let [tr, tg, tb] = tonemap_rgb(r, g, b, tonemap_mode);
+                    buf[o] = tr;
+                    buf[o + 1] = tg;
+                    buf[o + 2] = tb;
+                    buf[o + 3] = 255;
+                }
+            }
+            buf
+        };
 
         save_png(Path::new(&scene.output_png), out_w, out_h, &rgba)?;
         let mean = if fg_count > 0 {
@@ -2849,15 +3672,16 @@ mod tests {
     #[test]
     fn test_downsample_box_linear_sanitizes() {
         let src = vec![
-            [1.0, 1.0, 1.0],
-            [f32::NAN, 1.0, 1.0],
-            [1.0, f32::INFINITY, 1.0],
-            [-2.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 1.0],
+            [f32::NAN, 1.0, 1.0, 0.0],
+            [1.0, f32::INFINITY, 1.0, 1.0],
+            [-2.0, 1.0, 1.0, 0.0],
         ];
         let out = downsample_box_linear(&src, 1, 1, 2);
         assert!(out[0][0].is_finite() && out[0][1].is_finite() && out[0][2].is_finite());
         assert!((out[0][0] - 0.5).abs() < 1e-5);
         assert!((out[0][2] - 1.0).abs() < 1e-5);
+        assert!((out[0][3] - 0.5).abs() < 1e-5);
     }
 
     #[test]
@@ -2865,12 +3689,30 @@ mod tests {
         assert_eq!(default_shadow_cmp(), "le");
         assert_eq!(default_tonemap(), "ingame");
         assert_eq!(parse_tonemap_strict("InGame").unwrap(), TonemapMode::Ingame);
+        assert_eq!(
+            parse_tonemap_strict("ingame_legacy").unwrap(),
+            TonemapMode::IngameLegacy
+        );
         assert!(parse_tonemap_strict("bogus").is_err());
         assert_eq!(parse_shadow_cmp_strict("LE").unwrap(), ShadowCmp::Le);
         assert_eq!(parse_shadow_cmp_strict("ge").unwrap(), ShadowCmp::Ge);
         assert!(parse_shadow_cmp_strict("lt").is_err());
         assert_eq!(parse_shadow_mode_strict("LIT").unwrap(), ShadowMode::Lit);
+        assert_eq!(parse_shadow_mode_strict("auto").unwrap(), ShadowMode::Auto);
         assert!(parse_shadow_mode_strict("bad").is_err());
+        assert_eq!(
+            parse_lighting_preset_strict("Dorm").unwrap(),
+            LightingPreset::Dorm
+        );
+        assert_eq!(
+            parse_lighting_preset_strict("night").unwrap(),
+            LightingPreset::Night
+        );
+        assert!(parse_lighting_preset_strict("space").is_err());
+        assert_eq!(parse_bloom_scale_str("auto").unwrap(), 1.0);
+        assert_eq!(parse_bloom_scale_str("off").unwrap(), 0.0);
+        assert!((parse_bloom_scale_str("0.75").unwrap() - 0.75).abs() < 1e-6);
+        assert!(parse_bloom_scale_str("-1.0").is_err());
         assert_eq!(parse_ib_format_strict("U32").unwrap(), true);
         assert_eq!(parse_ib_format_strict("DXGI_FORMAT_R16_UINT").unwrap(), false);
         assert!(parse_ib_format_strict("u64").is_err());
@@ -2926,16 +3768,20 @@ mod tests {
 
     #[test]
     fn test_patch_cb0_lighting_reflection_driven() {
-        let mut cb0 = vec![0.0f32; 2780 * 4];
+        let mut cb0 = vec![0.0f32; 2865 * 4];
         cb0[2699 * 4 + 1] = 0.5;
         cb0[2699 * 4 + 2] = -0.866;
         cb0[2704 * 4] = 4.0; // Face-HairShadow light count sentinel
+        cb0[2771 * 4 + 3] = 1.0; // char_grade.saturation
+        cb0[2772 * 4] = 0.98; // char_grade.contrast
+        cb0[2772 * 4 + 1] = 1.0; // char_grade.brightness
         let bytes = write_f32_vec(&cb0);
 
         let light = LightingSpec {
             sun_pitch_deg: Some(45.0),
             char_light_color: Some([1.0, 0.9, 0.8]),
-            ambient_fill: Some(0.32),
+            ambient_tint: Some([0.9, 0.95, 1.0]),
+            ambient_fill: Some(0.548),
             head_forward: Some([0.0, 0.0, -1.0]),
             head_right: Some([1.0, 0.0, 0.0]),
             ..Default::default()
@@ -2951,12 +3797,84 @@ mod tests {
             sun_color_reg: Some(2700),
             ..Default::default()
         };
-        let patched = read_f32_vec(&patch_cb0_lighting(&bytes, &light, &sheer_refl));
+        let patched = read_f32_vec(&patch_cb0_lighting(
+            &bytes,
+            &[],
+            None,
+            &light,
+            None,
+            &sheer_refl,
+        ));
         assert_eq!(patched[2769 * 4 + 2], 1.0, "daylight gate must be enabled");
         assert_eq!(patched[2770 * 4], 1.0);
-        assert_eq!(patched[2776 * 4 + 2], 0.32);
+        assert_eq!(patched[2776 * 4 + 2], 0.548);
+        // ambient_tint must NOT overwrite char_grade [1.0, 0.98, 1.0] at (base+2).w..(base+3).xy!
+        assert_eq!(patched[2771 * 4 + 3], 1.0);
+        assert_eq!(patched[2772 * 4], 0.98);
+        assert_eq!(patched[2772 * 4 + 1], 1.0);
+        // Instead ambient_tint writes pure RGB character tint at (base+82..84) = 2851..2853!
+        assert_eq!(patched[2851 * 4], 1.0);
+        assert_eq!(patched[2853 * 4], 1.0);
+        assert_eq!(patched[2852 * 4], 0.9);
+        assert_eq!(patched[2852 * 4 + 1], 0.95);
+        assert_eq!(patched[2852 * 4 + 2], 1.0);
         assert_eq!(patched[2755 * 4], 0.0, "must not touch cb0[2755]");
         assert_eq!(patched[2704 * 4], 4.0, "must not corrupt cb0[2704].x when uses_head_basis=false");
+
+        // Preset + follow_camera test on Body (base=2754)
+        let body_refl = PsReflection {
+            light_base: Some(2754),
+            pitch_clamp_reg: Some((2758, 0)),
+            has_body_sheen_slots: true,
+            uses_head_basis: false,
+            sun_dir_reg: Some(2699),
+            sun_color_reg: Some(2700),
+            ..Default::default()
+        };
+        let cam_back = CameraSpec {
+            target_local: [0.0, 1.0, 0.0],
+            yaw_deg: 180.0,
+            pitch_deg: 0.0,
+            distance: 1.5,
+            fov_deg: 35.0,
+            sun_yaw_offset_deg: None,
+            roll_deg: None,
+        };
+        let preset_light = LightingSpec {
+            preset: Some("night".to_string()),
+            follow_camera: Some(true),
+            ..Default::default()
+        };
+        let p_night = read_f32_vec(&patch_cb0_lighting(
+            &bytes,
+            &[],
+            Some(&cam_back),
+            &preset_light,
+            Some(LightingPreset::Night),
+            &body_refl,
+        ));
+        assert_eq!(p_night[2756 * 4 + 1], 0.0, "night preset must select night toon ramp row (0.0)");
+        assert_eq!(p_night[2761 * 4 + 2], 0.548);
+        assert!(p_night[2699 * 4 + 2] < -0.5, "follow_camera at yaw=180 must rotate sun to -Z back side");
+    }
+
+    #[test]
+    fn test_gpu_ingame_post_pipeline() {
+        let mut dx = Dx11Renderer::new().expect("D3D11 hardware device");
+        let params = build_preset_post_params(LightingPreset::Day, 1.0, 1.0, false);
+        let hdr = vec![
+            [0.04, 0.14, 0.28, 0.0], // clear_color background (cov=0)
+            [0.50, 0.38, 0.32, 1.0], // warm skin midtone (cov=1)
+            [1.60, 1.55, 1.50, 1.0], // bright specular highlight > bloom threshold (cov=1)
+            [0.02, 0.02, 0.03, 1.0], // dark ink outline (cov=1)
+        ];
+        let rgba = dx
+            .run_ingame_post(&hdr, 2, 2, &params)
+            .expect("GPU LutBuilder + Bloom + UberPost");
+        assert_eq!(rgba.len(), 16);
+        // Highlight pixel (idx 2) must be bright, outline pixel (idx 3) must be dark crisp ink
+        assert!(rgba[8] > 210 && rgba[9] > 210 && rgba[10] > 200, "highlight RGB: {:?}", &rgba[8..12]);
+        assert!(rgba[12] < 70 && rgba[13] < 70 && rgba[14] < 80, "outline RGB: {:?}", &rgba[12..16]);
     }
 
     #[test]
