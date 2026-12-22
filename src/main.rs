@@ -14,7 +14,7 @@
 //!      or a custom float scale (`0.0..=4.0`), with foreground masking so
 //!      `clear_color` never emits fake bloom or pollutes `mean_hdr`.
 //!   4. `aa`: Prefer `"ssaa4x"` (Linear HDR 4x supersampling) for razor-sharp
-//!      eyelashes, fine fabric detail, and ink outlines with zero temporal AI blur.
+//!      eyelashes, 12D weave, and ink outlines with zero temporal AI blur.
 //!   5. `shadow_mode`: `"lit"` (default 100% unshadowed), `"dump"` (original dump
 //!      shadow maps), or `"auto"` (`"dump"` when pose & light direction match the
 //!      dump, automatically switching to `"lit"` when geometry or light rotates).
@@ -32,7 +32,14 @@
 mod dds;
 mod dlss;
 mod dx11;
+mod gltf_motion;
+mod motion;
+mod rig;
+mod sequence;
 mod shex;
+mod skinning;
+mod springbone;
+mod xmath;
 
 use anyhow::{anyhow, bail, Context, Result};
 use dlss::{DlssPreset, DlssQuality, NgxDlssContext};
@@ -52,7 +59,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 const D3D11_MAX_TEX2D_DIM: u32 = 16384;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AaMode {
+pub(crate) enum AaMode {
     None,
     Ssaa2x,
     Ssaa4x,
@@ -103,7 +110,7 @@ impl AaMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TonemapMode {
+pub(crate) enum TonemapMode {
     Ingame,
     IngameLegacy,
     Srgb,
@@ -126,7 +133,7 @@ fn parse_tonemap_strict(s: &str) -> Result<TonemapMode> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShadowMode {
+pub(crate) enum ShadowMode {
     Lit,
     Dump,
     Auto,
@@ -142,7 +149,7 @@ fn parse_shadow_mode_strict(s: &str) -> Result<ShadowMode> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LightingPreset {
+pub(crate) enum LightingPreset {
     Dump,
     Day,
     Night,
@@ -231,7 +238,7 @@ impl<'de> Deserialize<'de> for BloomConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShadowCmp {
+pub(crate) enum ShadowCmp {
     Le,
     Ge,
 }
@@ -340,7 +347,7 @@ fn parse_stencil_op_strict(s: &str) -> Result<D3D11_STENCIL_OP> {
 }
 
 #[derive(Debug, Default)]
-struct CliOverrides {
+pub(crate) struct CliOverrides {
     aa: Option<AaMode>,
     bloom_scale: Option<f32>,
     shader_dir: Option<PathBuf>,
@@ -350,6 +357,9 @@ struct CliOverrides {
     dlss_auto_exposure: Option<bool>,
     dlss_jitter_sign: Option<f32>,
     temporal_frames: Option<u32>,
+    pub(crate) native_mode: Option<rig::NativeBoneMode>,
+    pub(crate) phys_strength: Option<f32>,
+    pub(crate) compare_apmr: Option<PathBuf>,
     scenes: Vec<String>,
 }
 
@@ -425,19 +435,52 @@ fn parse_cli() -> Result<CliOverrides> {
                 }
                 ov.temporal_frames = Some(n);
             }
+            "--native-mode" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--native-mode requires rigid|solver|recorded"))?;
+                ov.native_mode = Some(match v.trim().to_ascii_lowercase().as_str() {
+                    "rigid" => rig::NativeBoneMode::Rigid,
+                    "solver" => rig::NativeBoneMode::Solver,
+                    "recorded" => rig::NativeBoneMode::Recorded,
+                    other => bail!("Unknown --native-mode '{}' (expected rigid|solver|recorded)", other),
+                });
+            }
+            "--phys-strength" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--phys-strength requires a float >= 0"))?;
+                let s = v.parse::<f32>().context("parse --phys-strength")?;
+                if !s.is_finite() || s < 0.0 {
+                    bail!("--phys-strength must be finite and >= 0 (got {})", s);
+                }
+                ov.phys_strength = Some(s);
+            }
+            "--compare-apmr" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--compare-apmr requires an APMR .buf path"))?;
+                ov.compare_apmr = Some(PathBuf::from(v));
+            }
             "-h" | "--help" => {
                 println!(
                     "Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]\n\
                      Options:\n\
                        --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>\n\
                        --bloom <auto|off|FLOAT>         (default: auto = 1.0x)\n\
-                       --shader-dir <path>              (default: <exe_dir>\\shaders or .\\shaders)\n\
+                       --shader-dir <path>              (default: <exe_dir>\\shaders)\n\
                        --shader-cache-dir <path>        (optional fallback ShaderCache for *_regex.bin)\n\
-                       --dlss-dir <path>                (default: <exe_dir> or .)\n\
+                       --dlss-dir <path>                (default: E:\\Game\\AzurPromilia)\n\
                        --dlss-preset <K|J|L|M|default>  (default: K, DLSS 4 Transformer)\n\
                        --dlss-auto-exposure <true|false> (default: false)\n\
                        --dlss-jitter-sign <1|-1>        (default: 1)\n\
-                       --temporal-frames <N>            (default: auto per DLSS scale / 16)"
+                       --temporal-frames <N>            (default: auto per DLSS scale / 16)\n\
+                       --native-mode <rigid|solver|recorded> (sequence SpringBone chain mode override)\n\
+                       --phys-strength <FLOAT>          (sequence custom physics CS strength override)\n\
+                       --compare-apmr <path>            (compare solved sequence against recorded APMR .buf)"
                 );
                 std::process::exit(0);
             }
@@ -452,10 +495,10 @@ fn parse_cli() -> Result<CliOverrides> {
     Ok(ov)
 }
 
-#[derive(Debug, Deserialize)]
-struct CameraSpec {
-    /// Target point in character local space (e.g. [0.0, 1.0, 0.0] for torso center)
-    target_local: [f32; 3],
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CameraSpec {
+    /// Target point in character local space (e.g. [0.0, 1.03, 0.05] for Shalle's belly)
+    pub(crate) target_local: [f32; 3],
     /// Orbit yaw around character front in degrees (0 = dead front, +35 = right 3/4, -35 = left 3/4)
     #[serde(default)]
     yaw_deg: f32,
@@ -548,15 +591,15 @@ struct CbPatchSpec {
 }
 
 #[derive(Debug, Deserialize)]
-struct DrawSpec {
+pub(crate) struct DrawSpec {
     dump_dir: String,
-    draw_id: String,
+    pub(crate) draw_id: String,
     #[serde(default)]
     vs_bin: Option<String>,
     #[serde(default)]
     ps_bin: Option<String>,
     #[serde(default)]
-    vb0_path: Option<String>,
+    pub(crate) vb0_path: Option<String>,
     #[serde(default)]
     vb0_stride: Option<u32>,
     #[serde(default)]
@@ -597,10 +640,24 @@ struct DrawSpec {
     stencil_func: Option<String>, // "always" | "equal" | "not_equal" | ...
     #[serde(default)]
     stencil_pass: Option<String>, // "keep" | "replace" | "zero" | ...
+    #[serde(default)]
+    pub(crate) skin_rest_vb0: Option<String>,
+    #[serde(default)]
+    pub(crate) skin_weights: Option<String>,
+    #[serde(default)]
+    pub(crate) skin_weights_stride: Option<u32>,
+    #[serde(default)]
+    pub(crate) skin_phys_mask: Option<String>,
+    #[serde(default)]
+    pub(crate) skin_cs_hlsl: Option<String>,
+    #[serde(default)]
+    pub(crate) skin_part_id: Option<u32>,
+    #[serde(default)]
+    pub(crate) skin_group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct SceneSpec {
+pub(crate) struct SceneSpec {
     #[serde(default)]
     shader_dir: Option<String>,
     #[serde(default)]
@@ -636,11 +693,14 @@ struct SceneSpec {
     #[serde(default)]
     temporal_frames: Option<u32>,
     #[serde(default)]
-    camera: Option<CameraSpec>,
+    pub(crate) camera: Option<CameraSpec>,
     #[serde(default)]
     lighting: Option<LightingSpec>,
-    draws: Vec<DrawSpec>,
+    pub(crate) draws: Vec<DrawSpec>,
+    #[serde(default)]
     output_png: String,
+    #[serde(default)]
+    sequence: Option<sequence::SequenceSpec>,
 }
 
 fn default_shader_dir() -> PathBuf {
@@ -1159,7 +1219,7 @@ fn halton(mut index: u32, base: u32) -> f32 {
 /// - `cb0[52..55]` (`UNITY_MATRIX_V`)
 /// - `cb0[56..59]` (`UNITY_MATRIX_I_V` / `unity_CameraToWorld`)
 /// - `cb0[73..76]` (`PrevViewProj = P * V`)
-fn patch_cb0_camera(
+pub(crate) fn patch_cb0_camera(
     cb0_bytes: &[u8],
     cb1_bytes: &[u8],
     cam: &CameraSpec,
@@ -2155,8 +2215,23 @@ fn save_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn apply_head_basis_to_cb0(cb0_bytes: &mut Vec<u8>, head_fwd: [f32; 3], head_right: [f32; 3]) {
+    let mut cb0 = read_f32_vec(cb0_bytes);
+    if cb0.len() >= 2705 * 4 {
+        let nf = norm3(head_fwd);
+        let nr = norm3(head_right);
+        cb0[2703 * 4] = nf[0];
+        cb0[2703 * 4 + 1] = nf[1];
+        cb0[2703 * 4 + 2] = nf[2];
+        cb0[2704 * 4] = nr[0];
+        cb0[2704 * 4 + 1] = nr[1];
+        cb0[2704 * 4 + 2] = nr[2];
+        *cb0_bytes = write_f32_vec(&cb0);
+    }
+}
+
 /// Prepared GPU resources for one draw call (reused across all temporal jitter frames!)
-struct PreparedDraw {
+pub(crate) struct PreparedDraw {
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     il: ID3D11InputLayout,
@@ -2164,8 +2239,8 @@ struct PreparedDraw {
     blend_state: Option<ID3D11BlendState>,
     dss_override: Option<ID3D11DepthStencilState>,
     stencil_ref: u32,
-    vb0: ID3D11Buffer,
-    vb0_stride: u32,
+    pub(crate) vb0: ID3D11Buffer,
+    pub(crate) vb0_stride: u32,
     vb1: ID3D11Buffer,
     vb1_stride: u32,
     ib: ID3D11Buffer,
@@ -2173,12 +2248,17 @@ struct PreparedDraw {
     ib_byte_offset: u32,
     idx_start: u32,
     idx_count: u32,
-    base_vertex: i32,
-    vs_cb0_base: Option<Vec<u8>>,
-    ps_cb0_base: Option<Vec<u8>>,
+    pub(crate) base_vertex: i32,
+    pub(crate) vs_cb0_raw: Option<Vec<u8>>,
+    pub(crate) ps_cb0_raw: Option<Vec<u8>>,
+    pub(crate) vs_cb0_base: Option<Vec<u8>>,
+    pub(crate) ps_cb0_base: Option<Vec<u8>>,
     vs_cb0_buf: Option<ID3D11Buffer>,
     ps_cb0_buf: Option<ID3D11Buffer>,
-    vs_cbs_static: Vec<Option<ID3D11Buffer>>,
+    pub(crate) vs_cb1_base: Option<Vec<u8>>,
+    pub(crate) vs_cb1_dyn: Option<ID3D11Buffer>,
+    pub(crate) uses_head_basis: bool,
+    pub(crate) vs_cbs_static: Vec<Option<ID3D11Buffer>>,
     ps_cbs_static: Vec<Option<ID3D11Buffer>>,
     vs_srvs: Vec<Option<ID3D11ShaderResourceView>>,
     ps_srvs: Vec<Option<ID3D11ShaderResourceView>>,
@@ -2390,9 +2470,12 @@ fn prepare_draws(
             .unwrap_or_default();
 
         // H6: NEVER call `patch_cb0_lighting` on `vs_cb0_base` (prevents corrupting Face Outline VS cb0[2758].x!)
+        let mut vs_cb0_raw: Option<Vec<u8>> = None;
         let vs_cb0_base = match disc.vs_cbs.get(&0) {
             Some((p, _)) => {
-                let mut b = fs::read(p)?;
+                let raw = fs::read(p)?;
+                vs_cb0_raw = Some(raw.clone());
+                let mut b = raw;
                 if let Some(ref cam) = scene.camera {
                     b = patch_cb0_camera(&b, &cb1_orig, cam, render_w, render_h)
                         .with_context(|| format!("draw {} vs-cb0 camera patch", draw.draw_id))?;
@@ -2401,22 +2484,25 @@ fn prepare_draws(
             }
             None => None,
         };
+        let mut ps_cb0_raw: Option<Vec<u8>> = None;
         let ps_cb0_base = match disc.ps_cbs.get(&0) {
             Some((p, _)) => {
-                let mut b = fs::read(p)?;
-                if let Some(ref cam) = scene.camera {
-                    b = patch_cb0_camera(&b, &cb1_orig, cam, render_w, render_h)
-                        .with_context(|| format!("draw {} ps-cb0 camera patch", draw.draw_id))?;
-                }
+                let mut raw = fs::read(p)?;
                 if let Some(ref light) = effective_lighting {
-                    b = patch_cb0_lighting(
-                        &b,
+                    raw = patch_cb0_lighting(
+                        &raw,
                         &cb1_orig,
                         scene.camera.as_ref(),
                         light,
                         lighting_preset,
                         &ps_refl,
                     );
+                }
+                ps_cb0_raw = Some(raw.clone());
+                let mut b = raw;
+                if let Some(ref cam) = scene.camera {
+                    b = patch_cb0_camera(&b, &cb1_orig, cam, render_w, render_h)
+                        .with_context(|| format!("draw {} ps-cb0 camera patch", draw.draw_id))?;
                 }
                 Some(b)
             }
@@ -2832,10 +2918,15 @@ fn prepare_draws(
             idx_start,
             idx_count,
             base_vertex,
+            vs_cb0_raw,
+            ps_cb0_raw,
             vs_cb0_base,
             ps_cb0_base,
             vs_cb0_buf,
             ps_cb0_buf,
+            vs_cb1_base: if cb1_orig.is_empty() { None } else { Some(cb1_orig) },
+            vs_cb1_dyn: None,
+            uses_head_basis: ps_refl.uses_head_basis,
             vs_cbs_static,
             ps_cbs_static,
             vs_srvs,
@@ -3309,7 +3400,7 @@ fn render_scene(
         };
         let clamp_samp = dx.samp_clamp.clone();
 
-        let (prepared, max_ps_srvs, max_vs_srvs) = prepare_draws(
+        let (mut prepared, max_ps_srvs, max_vs_srvs) = prepare_draws(
             dx,
             scene,
             &shader_dir,
@@ -3324,6 +3415,111 @@ fn render_scene(
             render_h,
         )?;
 
+        if let Some(ref seq) = scene.sequence {
+            return sequence::render_sequence(
+                dx,
+                dlss_ctx,
+                scene,
+                seq,
+                cli,
+                out_w,
+                out_h,
+                render_w,
+                render_h,
+                aa_mode,
+                tonemap_mode,
+                lighting_preset,
+                shadow_mode,
+                shadow_cmp,
+                bloom_scale,
+                dlss_preset,
+                dlss_auto_exposure,
+                dlss_jitter_sign,
+                temporal_frames,
+                &rt0_tex,
+                &rtv0,
+                &ds_tex,
+                &dsv,
+                &dss,
+                &clamp_samp,
+                scene_uses_stencil,
+                &mut prepared,
+                max_ps_srvs,
+                max_vs_srvs,
+            );
+        }
+
+        if scene.output_png.trim().is_empty() {
+            bail!("Static scene requires non-empty 'output_png' (or provide 'sequence')");
+        }
+
+        render_prepared_frame_to_png(
+            dx,
+            dlss_ctx,
+            scene,
+            Path::new(&scene.output_png),
+            out_w,
+            out_h,
+            render_w,
+            render_h,
+            aa_mode,
+            tonemap_mode,
+            lighting_preset,
+            shadow_mode,
+            shadow_cmp,
+            bloom_scale,
+            dlss_preset,
+            dlss_auto_exposure,
+            dlss_jitter_sign,
+            temporal_frames,
+            &rt0_tex,
+            &rtv0,
+            &ds_tex,
+            &dsv,
+            &dss,
+            &clamp_samp,
+            scene_uses_stencil,
+            &prepared,
+            max_ps_srvs,
+            max_vs_srvs,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_prepared_frame_to_png(
+    dx: &mut Dx11Renderer,
+    dlss_ctx: &mut Option<NgxDlssContext>,
+    scene: &SceneSpec,
+    output_png: &Path,
+    out_w: u32,
+    out_h: u32,
+    render_w: u32,
+    render_h: u32,
+    aa_mode: AaMode,
+    tonemap_mode: TonemapMode,
+    lighting_preset: Option<LightingPreset>,
+    _shadow_mode: ShadowMode,
+    _shadow_cmp: ShadowCmp,
+    bloom_scale: f32,
+    dlss_preset: DlssPreset,
+    dlss_auto_exposure: bool,
+    dlss_jitter_sign: f32,
+    temporal_frames: u32,
+    rt0_tex: &ID3D11Texture2D,
+    rtv0: &ID3D11RenderTargetView,
+    ds_tex: &ID3D11Texture2D,
+    dsv: &ID3D11DepthStencilView,
+    dss: &ID3D11DepthStencilState,
+    clamp_samp: &ID3D11SamplerState,
+    scene_uses_stencil: bool,
+    prepared: &[PreparedDraw],
+    max_ps_srvs: usize,
+    max_vs_srvs: usize,
+) -> Result<()> {
+    unsafe {
         let empty_ps_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_ps_srvs];
         let empty_vs_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_vs_srvs];
 
@@ -3333,39 +3529,39 @@ fn render_scene(
             AaMode::None => {
                 execute_render_pass(
                     dx,
-                    &rtv0,
-                    &dsv,
-                    &dss,
-                    &clamp_samp,
+                    rtv0,
+                    dsv,
+                    dss,
+                    clamp_samp,
                     &scene.clear_color,
                     scene_uses_stencil,
                     render_w,
                     render_h,
-                    &prepared,
+                    prepared,
                     0.0,
                     0.0,
                     true,
                 )?;
-                readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?
+                readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?
             }
             AaMode::Ssaa2x | AaMode::Ssaa4x => {
                 let scale = if aa_mode == AaMode::Ssaa4x { 4 } else { 2 };
                 execute_render_pass(
                     dx,
-                    &rtv0,
-                    &dsv,
-                    &dss,
-                    &clamp_samp,
+                    rtv0,
+                    dsv,
+                    dss,
+                    clamp_samp,
                     &scene.clear_color,
                     scene_uses_stencil,
                     render_w,
                     render_h,
-                    &prepared,
+                    prepared,
                     0.0,
                     0.0,
                     true,
                 )?;
-                let hi = readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?;
+                let hi = readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?;
                 downsample_box_linear(&hi, out_w, out_h, scale)
             }
             AaMode::Taa => {
@@ -3378,21 +3574,21 @@ fn render_scene(
                     let jy = halton(f + 1, 3) - 0.5;
                     execute_render_pass(
                         dx,
-                        &rtv0,
-                        &dsv,
-                        &dss,
-                        &clamp_samp,
+                        rtv0,
+                        dsv,
+                        dss,
+                        clamp_samp,
                         &scene.clear_color,
                         scene_uses_stencil,
                         render_w,
                         render_h,
-                        &prepared,
+                        prepared,
                         jx,
                         jy,
                         true,
                     )?;
                     let frame =
-                        readback_hdr_rgba(dx, &rt0_tex, render_w, render_h, &scene.clear_color)?;
+                        readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?;
                     // Karis luminance weighting on sanitized non-negative finite HDR
                     for (i, c) in frame.iter().enumerate() {
                         let r = sanitize_hdr(c[0]) as f64;
@@ -3487,15 +3683,15 @@ fn render_scene(
                     let jy = halton(f + 1, 3) - 0.5;
                     execute_render_pass(
                         dx,
-                        &rtv0,
-                        &dsv,
-                        &dss,
-                        &clamp_samp,
+                        rtv0,
+                        dsv,
+                        dss,
+                        clamp_samp,
                         &scene.clear_color,
                         scene_uses_stencil,
                         render_w,
                         render_h,
-                        &prepared,
+                        prepared,
                         jx,
                         jy,
                         true,
@@ -3508,12 +3704,12 @@ fn render_scene(
                     }
 
                     // H13: Clamp NaN / ±Inf / negative HDR in-place on GPU before DLSS neural receptive field
-                    dx.sanitize_hdr_uav(&rt0_tex, render_w, render_h)?;
+                    dx.sanitize_hdr_uav(rt0_tex, render_w, render_h)?;
 
                     dlss.evaluate(
                         &dx.ctx,
-                        &rt0_tex,
-                        &ds_tex,
+                        rt0_tex,
+                        ds_tex,
                         &mv_tex,
                         &dlss_out,
                         render_w,
@@ -3569,7 +3765,7 @@ fn render_scene(
                         )
                     })
                     .unwrap_or_else(|| {
-                        let fallback_p = infer_fallback_preset_from_draws(&prepared);
+                        let fallback_p = infer_fallback_preset_from_draws(prepared);
                         build_preset_post_params(
                             fallback_p,
                             scene.exposure,
@@ -3604,7 +3800,7 @@ fn render_scene(
             buf
         };
 
-        save_png(Path::new(&scene.output_png), out_w, out_h, &rgba)?;
+        save_png(output_png, out_w, out_h, &rgba)?;
         let mean = if fg_count > 0 {
             [
                 fg_sum[0] / fg_count as f64,
@@ -3616,7 +3812,7 @@ fn render_scene(
         };
         println!(
             "RENDERED {} ({}x{}, render={}x{}, aa={}, frames={}, draws={}, fg_px={}, mean_hdr=[{:.3},{:.3},{:.3}])",
-            scene.output_png,
+            output_png.display(),
             out_w,
             out_h,
             render_w,

@@ -1,0 +1,69 @@
+{
+  "shader_dir": "./shaders",
+  "width": 768,
+  "height": 1024,
+  "clear_color": [0.18, 0.21, 0.27, 1.0],
+  "tonemap": "ingame",
+  "exposure": 1.0,
+  "bloom": "auto",
+  "shadow_mode": "lit",
+  "shadow_cmp": "le",
+  "aa": "ssaa2x",
+  "camera": {
+    "target_local": [0.0, 0.92, 0.02],
+    "yaw_deg": 18.0,
+    "pitch_deg": 5.0,
+    "distance": 2.35,
+    "fov_deg": 35.0
+  },
+  "lighting": {
+    "preset": "day",
+    "follow_camera": true,
+    "ambient_fill": 0.548,
+    "sheen_intensity": 0.07,
+    "sheen_power": 3.0
+  },
+  "draws": [
+    {
+      "dump_dir": "C:/path/to/FrameAnalysis-dump",
+      "draw_id": "000100",
+      "cull": "none",
+      "vb0_path": "C:/path/to/mod/body_rest_vb0.buf",
+      "vb0_stride": 40,
+      "vb1_path": "C:/path/to/mod/body_texcoord.buf",
+      "vb1_stride": 16,
+      "ib_path": "C:/path/to/mod/body.ib",
+      "ib_format": "u32",
+      "skin_rest_vb0": "C:/path/to/mod/body_rest_vb0.buf",
+      "skin_weights": "C:/path/to/mod/body_weights.buf",
+      "skin_weights_stride": 32,
+      "skin_group": "main_body",
+      "tex_overrides": {
+        "0": "C:/path/to/mod/body_albedo.dds"
+      }
+    }
+  ],
+  "sequence": {
+    "rig": { "path": "C:/path/to/my_character_rig.json" },
+    "motion": {
+      "type": "gltf_jump_sequence",
+      "gltf_path": "./assets/motions/cc0_quaternius/apmi_cc0_core7.gltf",
+      "fps": 60.0,
+      "repeats": 1,
+      "idle_before_sec": 0.4,
+      "jump_air_sec": 0.45,
+      "peak_height_m": 0.28,
+      "idle_after_sec": 0.5,
+      "lock_xz": true
+    },
+    "substep_hz": 240.0,
+    "warmup_frames": 20,
+    "apply_root_to_cb1": true,
+    "camera_follow_root_y": false,
+    "output_dir": "output/jump_sequence",
+    "frame_pattern": "frame_{:04}.png",
+    "frame_step": 6,
+    "metrics_csv": "output/jump_metrics.csv"
+  },
+  "output_png": "output/preview.png"
+}

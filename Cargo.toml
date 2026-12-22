@@ -1,8 +1,8 @@
 [package]
 name = "apmi-offline-verifier"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Headless DirectX 11 offline shader replay & visual verification tool for Unity DX11 / APMI FrameAnalysis dumps, with DXBC SHEX reflection, SSAA/TAA, and native NVIDIA DLSS 4 / DLAA."
+description = "Headless DirectX 11 offline shader replay, SpringBone physics solver, glTF 2.0 motion retargeter & visual verification tool for Unity DX11 / APMI FrameAnalysis dumps, with DXBC SHEX reflection, SSAA/TAA, and native NVIDIA DLSS 4 / DLAA."
 license = "MIT"
 repository = "https://github.com/noire113-dev/apmi-offline-verifier"
 

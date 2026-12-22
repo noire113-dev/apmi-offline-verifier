@@ -1,6 +1,6 @@
-# apmi-offline-verifier v1.1
+# apmi-offline-verifier v1.2
 
-**Headless Hardware DirectX 11 Offline Shader Replay & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
+**Headless Hardware DirectX 11 Offline Shader Replay, SpringBone Physics, glTF 2.0 Motion Retargeting & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
 
 **English** | [한국어 (Korean)](README.ko.md)
 
@@ -26,6 +26,9 @@
   - GPU execution of 3DMigoto CB-patching Compute Shaders (`cb2_patch_cs`, `IniParams` on `cs-t120`) and direct `cb2_float4_overrides`.
 - **Complete DDS & WIC Texture Loader (`src/dds.rs`, `src/dx11.rs`)**: Supports `DX10` and legacy DX9 DDS (`BC1`–`BC7`, `*_TYPELESS`, depth formats, `TextureCube`, `TextureCubeArray`, `Texture2DArray`, full mip chains) plus `PNG`/`JPG` via WIC with automatic LUT-strip (`<= 32px`) mipmap protection.
 - **Custom Orbit Camera, 6 Real Scene Presets & `follow_camera`**: Orbit around any local-space target (`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), switch instantly between extracted in-game lighting + LUT environments (`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), lock key/rim lighting to the orbit camera (`"follow_camera": true`), or fine-tune sun direction, tint, `char_grade`, `ramp_day`, `shadow_lift`, `ambient_fill`, sheen, and Face SDF head basis.
+- **Data-Driven Hierarchical SpringBone Physics Solver (`src/springbone.rs`, `src/rig.rs`, `src/xmath.rs`)**: Pure-Rust zero-dependency world-space Stormer-Verlet spring-bone solver with automatic substepping (`omega * s <= 0.3`), torso/chest/arm/thigh capsule colliders, cone angle limits, twist-free `shortest_arc` orientation rebuild, teleport guard (`> 0.50 m/frame`), `rigid`/`solver`/`recorded` switching, multi-pose/weight pivot recovery, and multi-part `PartRemapSpec` scattering — completely data-driven via JSON `RigSpec` for any character, hair, skirt, or ribbon chain.
+- **Zero-Dep glTF 2.0 Humanoid Retargeter & CC0 1.0 Core Motion Bundle (`src/gltf_motion.rs`, `assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}`)**: Loads glTF 2.0 animations directly with full root-to-hips FK evaluation, Mirror-X conjugation, A-pose ↔ T-pose arm bind-offset compensation, swing-twist axial twist distribution (preventing knee/elbow candy-wrapping), and built-in `gltf_jump_sequence` (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`). Ships with a lightweight 380 KB 7-clip CC0-1.0 bundle (`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`).
+- **DX11 GPU Skinning + Persistent Custom Physics CS Sequence Runner (`src/skinning.rs`, `src/sequence.rs`, `src/motion.rs`)**: Combines CPU SpringBone bone palettes with optional user-supplied GPU Pass-1 persistent physics CS (`u6` `PhysState`, dispatched strictly 1×/frame) and Pass-2 GPU skinning CS (`u7` bound directly as VB0 with zero CPU readback, plus built-in 4-bone/8-bone fallback), dynamic `vs-cb1` root translation/yaw patching, `APMR v1` recorded ring playback (including multi-character `filter_part_id`/`filter_bone_count`), CSV displacement telemetry, and `--compare-apmr` calibration metrics.
 
 ---
 
@@ -101,13 +104,20 @@ Options:
   --dlss-auto-exposure <true|false> (default: false)
   --dlss-jitter-sign <1|-1>         (default: 1)
   --temporal-frames <N>             (default: auto per DLSS scale / 16)
+  --native-mode <rigid|solver|recorded>  (override RigSpec chain mode)
+  --phys-strength <FLOAT>           (override custom Pass-1/2 physics CS strength)
+  --compare-apmr <path>             (evaluate solver mm RMS/max vs APMR v1 recording)
   -h, --help                        Show help
 ```
 
 Example:
 
 ```powershell
+# Static single-frame preview
 .\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\scene.example.json
+
+# Multi-frame SpringBone + glTF Jump Sequence (see examples/sequence_jump.example.json)
+.\apmi-offline-verifier.exe --aa ssaa2x --shader-dir .\shaders examples\sequence_jump.example.json
 ```
 
 ---
@@ -161,7 +171,8 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a full temp
 
 ## Credits
 
-- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : Architecture, Rust DX11 & NGX DLSS implementation, DXBC bytecode reflection, multi-agent bug audit & verification
+- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : Architecture, Rust DX11 / NGX DLSS / GPU skinning sequence implementation, DXBC bytecode reflection & visual QA
+- <strong>Claude Opus 5.6 (Claude Code CLI)</strong> : Pure-Rust `xmath`/`rig`/`motion`/`springbone`/`gltf_motion` core physics solver, glTF 2.0 retargeter & code audit
 - <strong>noire113-dev</strong> : Project direction, real-game capture & testing, visual QA feedback & release curation
 
 ## License

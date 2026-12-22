@@ -1,6 +1,6 @@
-# apmi-offline-verifier v1.1
+# apmi-offline-verifier v1.2
 
-**Unity DX11 / APMI (3DMigoto) FrameAnalysis 덤프용 헤드리스 하드웨어 DirectX 11 오프라인 셰이더 리플레이 및 시각 검증 도구**
+**Unity DX11 / APMI (3DMigoto) FrameAnalysis 덤프용 헤드리스 하드웨어 DirectX 11 오프라인 셰이더 리플레이 · SpringBone 계층 물리 · glTF 2.0 모션 리타게팅 검증 도구**
 
 [English](README.md) | **한국어**
 
@@ -26,6 +26,9 @@
   - 3DMigoto CB 패치 컴퓨트 셰이더(`cb2_patch_cs`, `cs-t120` `IniParams`) GPU 실행 및 `cb2_float4_overrides` 직접 패치.
 - <strong>완전한 DDS & WIC 텍스처 로더 (<code>src/dds.rs</code>, <code>src/dx11.rs</code>)</strong>: `DX10` 및 레거시 DX9 DDS(`BC1`–`BC7`, `*_TYPELESS`, 뎁스 포맷, `TextureCube`, `TextureCubeArray`, `Texture2DArray`, 전체 밉맵 체인)와 WIC(`PNG`/`JPG`, 32px 이하 1D/LUT 스트립 밉맵 자동 보호)를 지원합니다.
 - **자유 궤도 카메라, 6종 실기 조명·LUT 프리셋 & `follow_camera`**: 캐릭터 로컬 좌표 기준 자유 회전/줌 카메라(`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), 인게임 실측 추출 환경 프리셋(`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), 카메라 회전 추적 조명(`"follow_camera": true`), 그리고 태양 방향·색상·`char_grade`·`ramp_day`·`shadow_lift`·`ambient_fill`·신(sheen)·얼굴 SDF 헤드 베이시스(`head_forward`/`head_right`) 정밀 제어를 지원합니다.
+- <strong>전 캐릭터 범용 계층 SpringBone 물리 솔버 (<code>src/springbone.rs</code>, <code>src/rig.rs</code>, <code>src/xmath.rs</code>)</strong>: 외부 의존성 없는 순수 Rust 월드 공간 Stormer-Verlet 스프링본 솔버로, 자동 서브스텝(`omega * s <= 0.3`), 몸통/가슴/팔/허벅지 캡슐 충돌체, 원뿔 각도 제한, 트위스트 누적 없는 `shortest_arc` 재조립, 텔레포트 가드(`> 0.50 m/frame`), `rigid`/`solver`/`recorded` 모드 전환, 다중 포즈·웨이트 기반 피벗 역산, 멀티 파츠 리맵(`PartRemapSpec`)을 제공합니다. 특정 캐릭터에 종속되지 않고 JSON `RigSpec`만으로 가슴·머리카락·치마·리본 등 모든 본 체인을 구동합니다.
+- <strong>무의존성 glTF 2.0 휴머노이드 리타게터 & CC0 1.0 코어 모션 번들 (<code>src/gltf_motion.rs</code>, <code>assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}</code>)</strong>: 루트-힙 전체 FK 선평가, Mirror-X 공액 변환, A-포즈 ↔ T-포즈 상완 바인드 오프셋 보정, 스윙-트위스트 분해 기반 축방향 트위스트 분배(무릎/팔꿈치 꼬임 방지), 제자리 점프 시퀀스(`gltf_jump_sequence`: `Idle_Loop → Jump_Start → Jump_Loop + 포물선 world_y → Jump_Land → Idle_Loop`)를 내장했습니다. 경량 380 KB 7종 CC0-1.0 모션 번들(`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`)을 함께 포함합니다.
+- <strong>DX11 GPU 스키닝 + 커스텀 물리 CS 시퀀스 러너 (<code>src/skinning.rs</code>, <code>src/sequence.rs</code>, <code>src/motion.rs</code>)</strong>: CPU SpringBone 본 행렬 결과에 사용자 커스텀 GPU Pass 1 물리 CS(`u6` `PhysState`, 프레임당 정확히 1회 디스패치)와 Pass 2 GPU 스키닝 CS(`u7`을 제로 리드백으로 VB0 직결, 기본 4본/8본 폴백 내장), 동적 `vs-cb1` 루트 이동·회전 패치, `APMR v1` 녹화본 재생(다중 캐릭터 `filter_part_id`/`filter_bone_count` 자동 추출 지원), CSV 변위 로그 및 `--compare-apmr` 정밀 비교를 통합 실행합니다.
 
 ---
 
@@ -101,13 +104,20 @@ Options:
   --dlss-auto-exposure <true|false> (기본값: false)
   --dlss-jitter-sign <1|-1>         (기본값: 1)
   --temporal-frames <N>             (기본값: DLSS 스케일별 자동 / 16)
+  --native-mode <rigid|solver|recorded>  (RigSpec 체인 모드 일괄 덮어쓰기)
+  --phys-strength <FLOAT>           (커스텀 Pass 1/2 물리 CS 강도 덮어쓰기)
+  --compare-apmr <path>             (APMR v1 실기 녹화본 대비 mm 오차 비교)
   -h, --help                        도움말 출력
 ```
 
 실행 예시:
 
 ```powershell
+# 단일 프레임 프리뷰
 .\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\scene.example.json
+
+# 멀티 프레임 SpringBone + glTF 점프 시퀀스 (examples/sequence_jump.example.json 참고)
+.\apmi-offline-verifier.exe --aa ssaa2x --shader-dir .\shaders examples\sequence_jump.example.json
 ```
 
 ---
@@ -161,7 +171,8 @@ Options:
 
 ## 크레딧 (Credits)
 
-- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : 아키텍처 설계, Rust DX11·NGX DLSS 구현, DXBC 바이트코드 리플렉션, 멀티에이전트 버그 감사 및 검증
+- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : 아키텍처 설계, Rust DX11·NGX DLSS·GPU 스키닝 시퀀스 구현, DXBC 바이트코드 리플렉션 및 시각 QA 검증
+- <strong>Claude Opus 5.6 (Claude Code CLI)</strong> : 순수 Rust `xmath`/`rig`/`motion`/`springbone`/`gltf_motion` 코어 물리·리타게터 구현 및 코드 감사
 - <strong>noire113-dev</strong> : 프로젝트 기획·방향 설정, 실기 캡처·테스트, 시각 QA 피드백 및 릴리스 관리
 
 ## 라이선스

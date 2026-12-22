@@ -1,0 +1,1625 @@
+#![allow(dead_code)]
+//! Motion sources for the offline physics solver: APMR v1 recordings
+//! (`recorder/shaders/apmi_bone_recorder.hlsl`), procedural presets, key poses, static dumps and
+//! retargeted glTF clips ([`crate::gltf_motion`]).
+//!
+//! Palettes hold rest -> object space matrices, so an identity palette is the rest pose.
+
+use crate::gltf_motion::{
+    build_gltf_clip_sequence, build_gltf_jump_sequence, GltfJumpSequenceConfig, DEFAULT_A_POSE_DEG,
+};
+use crate::rig::RigSpec;
+use crate::xmath::{Mat4, Quat, Vec3};
+use anyhow::{bail, ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::f64::consts::{PI, TAU};
+use std::fs;
+use std::iter::successors;
+use std::path::Path;
+
+pub const APMR_MAGIC: u32 = 0x524D_5041;
+pub const APMR_VERSION: u32 = 1;
+pub const APMR_GLOBAL_HDR_BYTES: usize = 64;
+pub const APMR_FRAME_HDR_BYTES: usize = 64;
+pub const APMR_MAX_BONES: usize = 256;
+
+const APMR_FRAME_STRIDE: usize = APMR_FRAME_HDR_BYTES + APMR_MAX_BONES * 64;
+const FLAG_CB1_VALID: u32 = 1;
+const FLAG_IS_PARTY: u32 = 2;
+
+const FALLBACK_DT: f64 = 1.0 / 60.0;
+pub(crate) const MAX_FRAMES: usize = 100_000;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RootPose {
+    pub world_pos: Vec3,
+    pub facing_yaw: f64,
+    pub cb1_valid: bool,
+}
+
+impl RootPose {
+    /// A known root at the world origin, facing +Z.
+    pub fn identity() -> Self {
+        RootPose {
+            world_pos: Vec3::zero(),
+            facing_yaw: 0.0,
+            cb1_valid: true,
+        }
+    }
+
+    pub fn facing_xz(&self) -> [f32; 2] {
+        let (s, c) = self.facing_yaw.sin_cos();
+        [s as f32, c as f32]
+    }
+
+    pub fn to_mat4(&self) -> Mat4 {
+        Mat4::from_root(self.world_pos, self.facing_yaw)
+    }
+
+    /// Yaw takes the shortest way around.
+    pub fn lerp(&self, other: &RootPose, t: f64) -> RootPose {
+        let d = other.facing_yaw - self.facing_yaw;
+        let d = d - TAU * (d / TAU).round();
+        RootPose {
+            world_pos: self.world_pos.lerp(other.world_pos, t),
+            facing_yaw: self.facing_yaw + d * t,
+            cb1_valid: if t < 0.5 {
+                self.cb1_valid
+            } else {
+                other.cb1_valid
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MotionFrame {
+    pub dt: f64,
+    pub time_sec: f64,
+    pub root: RootPose,
+    pub palette: Vec<Mat4>,
+    pub is_party: bool,
+}
+
+/// Frames unwrapped from an APMR ring, oldest first.
+#[derive(Debug, Clone)]
+pub struct RecordedClip {
+    pub part_id: u32,
+    pub bone_count: usize,
+    pub capacity: usize,
+    pub total_written: u32,
+    pub frames: Vec<MotionFrame>,
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn f32_at(b: &[u8], off: usize) -> f64 {
+    f64::from(f32::from_bits(u32_at(b, off)))
+}
+
+fn put_words(out: &mut [u8], off: usize, words: &[u32]) {
+    for (dst, w) in out[off..].chunks_exact_mut(4).zip(words) {
+        dst.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// Validated global header of an APMR ring.
+struct RingHeader {
+    part_id: u32,
+    bone_count: usize,
+    capacity: usize,
+    total_written: u32,
+    /// Written slots, oldest first.
+    slots: Vec<usize>,
+}
+
+impl RingHeader {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() >= APMR_GLOBAL_HDR_BYTES,
+            "APMR file too small ({} bytes)",
+            bytes.len()
+        );
+        let magic = u32_at(bytes, 0);
+        ensure!(
+            magic == APMR_MAGIC,
+            "Bad APMR magic {magic:#010x} (expected {APMR_MAGIC:#010x})"
+        );
+        let version = u32_at(bytes, 4);
+        ensure!(
+            version == APMR_VERSION,
+            "Unsupported APMR version {version} (expected {APMR_VERSION})"
+        );
+        let word = |off: usize| u32_at(bytes, off) as usize;
+        let (capacity, bone_count, max_bones) = (word(8), word(12), word(16));
+        let (stride, write_head) = (word(20), word(24));
+        let total_written = u32_at(bytes, 28);
+        let part_id = u32_at(bytes, 32);
+        ensure!(capacity > 0, "APMR capacity is 0");
+        ensure!(
+            max_bones == APMR_MAX_BONES && stride == APMR_FRAME_STRIDE,
+            "Unexpected APMR layout: max_bones {max_bones}, frame_stride {stride} (expected {APMR_MAX_BONES}, {APMR_FRAME_STRIDE})"
+        );
+        ensure!(
+            (1..=APMR_MAX_BONES).contains(&bone_count),
+            "APMR bone_count {bone_count} out of range (1..={APMR_MAX_BONES})"
+        );
+        ensure!(
+            write_head < capacity,
+            "APMR write_head {write_head} out of range (capacity {capacity})"
+        );
+        let required = capacity
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(APMR_GLOBAL_HDR_BYTES))
+            .context("APMR size overflow")?;
+        ensure!(
+            bytes.len() >= required,
+            "APMR file truncated: {} bytes, expected {required}",
+            bytes.len()
+        );
+
+        let n = (total_written as usize).min(capacity);
+        let start = if (total_written as usize) < capacity {
+            0
+        } else {
+            write_head % capacity
+        };
+        Ok(RingHeader {
+            part_id,
+            bone_count,
+            capacity,
+            total_written,
+            slots: (0..n).map(|i| (start + i) % capacity).collect(),
+        })
+    }
+}
+
+/// Part id and bone count of the model recorded in `slot`.
+fn slot_model(bytes: &[u8], slot: usize) -> (u32, usize) {
+    let base = APMR_GLOBAL_HDR_BYTES + slot * APMR_FRAME_STRIDE;
+    (u32_at(bytes, base + 48), u32_at(bytes, base + 28) as usize)
+}
+
+impl RecordedClip {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let ring = RingHeader::parse(bytes)?;
+        let bone_count = ring.bone_count;
+        for &slot in &ring.slots {
+            let (_, frame_bones) = slot_model(bytes, slot);
+            ensure!(
+                frame_bones == bone_count,
+                "APMR slot {slot} has {frame_bones} bones but the ring header says {bone_count}; \
+                 the ring mixes several models, reset the recorder before capturing"
+            );
+        }
+        Ok(RecordedClip {
+            part_id: ring.part_id,
+            bone_count,
+            capacity: ring.capacity,
+            total_written: ring.total_written,
+            frames: Self::read_frames(bytes, &ring.slots, bone_count)?,
+        })
+    }
+
+    /// Like [`Self::from_bytes`], but accepts rings that mix several models: extracts the longest
+    /// contiguous run of frames that match the filters and share one bone count. `part_id` and
+    /// `bone_count` of the result are those of the run; the first of equally long runs wins.
+    pub fn from_bytes_filtered(
+        bytes: &[u8],
+        filter_part_id: Option<u32>,
+        filter_bone_count: Option<usize>,
+    ) -> Result<Self> {
+        if filter_part_id.is_none() && filter_bone_count.is_none() {
+            return Self::from_bytes(bytes);
+        }
+        let ring = RingHeader::parse(bytes)?;
+        let models: Vec<(u32, usize)> =
+            ring.slots.iter().map(|&s| slot_model(bytes, s)).collect();
+        let matches = |(part, bones): (u32, usize)| {
+            (1..=APMR_MAX_BONES).contains(&bones)
+                && filter_part_id.map_or(true, |p| p == part)
+                && filter_bone_count.map_or(true, |b| b == bones)
+        };
+        let (mut best, mut run_start) = (0..0usize, 0usize);
+        for (i, &model) in models.iter().enumerate() {
+            if !matches(model) {
+                run_start = i + 1;
+                continue;
+            }
+            if model.1 != models[run_start].1 {
+                run_start = i;
+            }
+            if i + 1 - run_start > best.len() {
+                best = run_start..i + 1;
+            }
+        }
+        if best.is_empty() {
+            let found: BTreeSet<(u32, usize)> = models.iter().copied().collect();
+            bail!(
+                "No APMR frame matches part_id {filter_part_id:?}, bone_count {filter_bone_count:?}; \
+                 the ring has (part_id, bone_count) {found:?}"
+            );
+        }
+        let (part_id, bone_count) = models[best.start];
+        Ok(RecordedClip {
+            part_id,
+            bone_count,
+            capacity: ring.capacity,
+            total_written: ring.total_written,
+            frames: Self::read_frames(bytes, &ring.slots[best], bone_count)?,
+        })
+    }
+
+    /// Reads `slots`, given oldest first, as frames of `bone_count` bones.
+    fn read_frames(bytes: &[u8], slots: &[usize], bone_count: usize) -> Result<Vec<MotionFrame>> {
+        let mut frames: Vec<MotionFrame> = Vec::with_capacity(slots.len());
+        let (mut last_pos, mut last_yaw, mut last_time) = (Vec3::zero(), 0.0, 0.0);
+        for &slot in slots {
+            let base = APMR_GLOBAL_HDR_BYTES + slot * APMR_FRAME_STRIDE;
+            let hdr = &bytes[base..base + APMR_FRAME_HDR_BYTES];
+            let flags = u32_at(hdr, 12);
+            let cb1_valid = flags & FLAG_CB1_VALID != 0;
+
+            let dt = f32_at(hdr, 4);
+            let dt = if dt.is_finite() && dt > 0.0 {
+                dt
+            } else {
+                FALLBACK_DT
+            };
+            let time = f32_at(hdr, 8);
+            last_time = if time.is_finite() {
+                time
+            } else {
+                last_time + dt
+            };
+            let pos = Vec3::new(f32_at(hdr, 16), f32_at(hdr, 20), f32_at(hdr, 24));
+            if pos.is_finite() {
+                last_pos = pos;
+            }
+            let (fx, fz) = (f32_at(hdr, 32), f32_at(hdr, 36));
+            // False for NaN too.
+            if cb1_valid && fx.hypot(fz) > 0.1 {
+                last_yaw = f64::atan2(fx, fz);
+            }
+
+            let mats = base + APMR_FRAME_HDR_BYTES;
+            let mut palette = Mat4::from_bytes_le(&bytes[mats..mats + bone_count * 64])?;
+            // Unused palette slots can hold garbage.
+            for m in &mut palette {
+                if !m.r.iter().flatten().all(|v| v.is_finite()) {
+                    *m = Mat4::identity();
+                }
+            }
+            frames.push(MotionFrame {
+                dt,
+                time_sec: last_time,
+                root: RootPose {
+                    world_pos: last_pos,
+                    facing_yaw: last_yaw,
+                    cb1_valid,
+                },
+                palette,
+                is_party: flags & FLAG_IS_PARTY != 0,
+            });
+        }
+        hold_invalid_roots(&mut frames);
+        Ok(frames)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Self> {
+        Self::from_file_filtered(path, None, None)
+    }
+
+    pub fn from_file_filtered(
+        path: &Path,
+        filter_part_id: Option<u32>,
+        filter_bone_count: Option<usize>,
+    ) -> Result<Self> {
+        let bytes = fs::read(path)
+            .with_context(|| format!("Failed to read APMR recording {}", path.display()))?;
+        Self::from_bytes_filtered(&bytes, filter_part_id, filter_bone_count)
+            .with_context(|| format!("Invalid APMR recording {}", path.display()))
+    }
+
+    /// Writes the ring as the recorder would leave it after `total_written` frames, the last of
+    /// which are the last frames of this clip.
+    pub fn to_ring_bytes(&self, capacity: usize, total_written: u32) -> Result<Vec<u8>> {
+        ensure!(
+            capacity > 0 && u32::try_from(capacity).is_ok(),
+            "Invalid APMR capacity {capacity}"
+        );
+        ensure!(
+            (1..=APMR_MAX_BONES).contains(&self.bone_count),
+            "APMR bone_count {} out of range (1..={APMR_MAX_BONES})",
+            self.bone_count
+        );
+        let total = total_written as usize;
+        let n = total.min(capacity);
+        ensure!(
+            self.frames.len() >= n,
+            "Clip has {} frames, the ring needs {n}",
+            self.frames.len()
+        );
+        let size = capacity
+            .checked_mul(APMR_FRAME_STRIDE)
+            .and_then(|n| n.checked_add(APMR_GLOBAL_HDR_BYTES))
+            .context("APMR size overflow")?;
+        let mut out = vec![0u8; size];
+        put_words(
+            &mut out,
+            0,
+            &[
+                APMR_MAGIC,
+                APMR_VERSION,
+                capacity as u32,
+                self.bone_count as u32,
+                APMR_MAX_BONES as u32,
+                APMR_FRAME_STRIDE as u32,
+                (total % capacity) as u32,
+                total_written,
+                self.part_id,
+            ],
+        );
+
+        let bits = |v: f64| (v as f32).to_bits();
+        for (i, f) in self.frames[self.frames.len() - n..].iter().enumerate() {
+            ensure!(
+                f.palette.len() == self.bone_count,
+                "Frame palette has {} bones, clip has {}",
+                f.palette.len(),
+                self.bone_count
+            );
+            let seq = total - n + i;
+            let base = APMR_GLOBAL_HDR_BYTES + (seq % capacity) * APMR_FRAME_STRIDE;
+            let mut flags = 0;
+            if f.root.cb1_valid {
+                flags |= FLAG_CB1_VALID;
+            }
+            if f.is_party {
+                flags |= FLAG_IS_PARTY;
+            }
+            let [px, py, pz] = f.root.world_pos.0.map(bits);
+            let [fx, fz] = f.root.facing_xz().map(f32::to_bits);
+            // World direction of the local +X axis.
+            let x_axis = f.root.to_mat4().row3(0).0;
+            put_words(
+                &mut out,
+                base,
+                &[
+                    seq as u32,
+                    bits(f.dt),
+                    bits(f.time_sec),
+                    flags,
+                    px,
+                    py,
+                    pz,
+                    self.bone_count as u32,
+                    fx,
+                    fz,
+                    bits(x_axis[0]),
+                    bits(x_axis[2]),
+                    self.part_id,
+                ],
+            );
+            let mut padded = f.palette.clone();
+            padded.resize(APMR_MAX_BONES, Mat4::identity());
+            let mats = base + APMR_FRAME_HDR_BYTES;
+            out[mats..base + APMR_FRAME_STRIDE].copy_from_slice(&Mat4::to_bytes_le(&padded));
+        }
+        Ok(out)
+    }
+}
+
+/// Frames without cb1 carry no usable root. Hold the nearest earlier valid root (or the first
+/// valid one for leading frames) so that a dropout does not look like a teleport.
+fn hold_invalid_roots(frames: &mut [MotionFrame]) {
+    let Some(mut last) = frames.iter().map(|f| f.root).find(|r| r.cb1_valid) else {
+        return;
+    };
+    for f in frames {
+        if f.root.cb1_valid {
+            last = f.root;
+        } else {
+            f.root = RootPose {
+                cb1_valid: false,
+                ..last
+            };
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProceduralMotion {
+    Idle,
+    Jump,
+    Walk,
+    Turn360,
+    JumpWalkTurn,
+}
+
+/// Rotation in the bone's rest frame. `pivot` defaults to the joint's `rest_pivot`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoneRotEntry {
+    pub bone: usize,
+    pub axis: [f64; 3],
+    pub angle_deg: f64,
+    #[serde(default)]
+    pub pivot: Option<[f64; 3]>,
+}
+
+/// `bone_rotations_deg` apply on top of `palette_path` (or the rest pose) and carry child bones
+/// along. Yaw is interpolated the short way, so split turns of 180 deg or more into several keys.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyPoseFrame {
+    pub time_sec: f64,
+    pub root_pos: [f64; 3],
+    pub facing_yaw_deg: f64,
+    #[serde(default)]
+    pub palette_path: Option<String>,
+    #[serde(default)]
+    pub bone_rotations_deg: Vec<BoneRotEntry>,
+}
+
+fn default_fps() -> f64 {
+    60.0
+}
+fn default_duration() -> f64 {
+    4.0
+}
+fn default_frames() -> usize {
+    60
+}
+fn default_true() -> bool {
+    true
+}
+fn default_a_pose_deg() -> f64 {
+    DEFAULT_A_POSE_DEG
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MotionSpec {
+    /// `loop_clip` repeats the clip up to `max_frames`, continuing the root path at each seam.
+    /// The filters pick one model out of a ring that mixes several
+    /// (see [`RecordedClip::from_bytes_filtered`]).
+    Recorded {
+        path: String,
+        #[serde(default)]
+        loop_clip: bool,
+        #[serde(default)]
+        max_frames: Option<usize>,
+        #[serde(default)]
+        override_dt: Option<f64>,
+        #[serde(default)]
+        filter_part_id: Option<u32>,
+        #[serde(default)]
+        filter_bone_count: Option<usize>,
+    },
+    /// `Jump` (2 s) and `JumpWalkTurn` (6 s) are sped up when `duration_sec` is shorter than
+    /// that and hold their final pose when it is longer.
+    Procedural {
+        preset: ProceduralMotion,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_duration")]
+        duration_sec: f64,
+    },
+    KeyPose {
+        frames: Vec<KeyPoseFrame>,
+        #[serde(default = "default_fps")]
+        fps: f64,
+    },
+    StaticDump {
+        cs_t2_path: String,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_frames")]
+        frames: usize,
+    },
+    /// One clip of a glTF 2.0 file, retargeted onto the rig. `duration_sec` defaults to the clip
+    /// length; past it, `*_Loop` clips repeat and other clips hold their last pose.
+    GltfClip {
+        gltf_path: String,
+        clip_name: String,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default)]
+        duration_sec: Option<f64>,
+        #[serde(default = "default_true")]
+        lock_xz: bool,
+        #[serde(default = "default_a_pose_deg")]
+        a_pose_deg: f64,
+    },
+    /// `Idle -> Jump_Start -> Jump_Loop -> Jump_Land -> Idle` with a parabolic root height.
+    GltfJumpSequence {
+        #[serde(flatten)]
+        config: GltfJumpSequenceConfig,
+    },
+}
+
+/// Bone indices sorted so that every parent precedes its children. `parents` must be acyclic.
+pub fn parent_first_order(parents: &[Option<usize>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..parents.len()).collect();
+    order.sort_by_cached_key(|&b| successors(Some(b), |&c| parents[c]).count());
+    order
+}
+
+/// Rotation `q` that also carries point `from` onto `to`.
+pub(crate) fn rigid_between(q: Quat, from: Vec3, to: Vec3) -> Mat4 {
+    Mat4::translation(from.mul_scalar(-1.0))
+        .mul(&q.to_mat4_row())
+        .mul(&Mat4::translation(to))
+}
+
+/// Hierarchy used to pose and interpolate palettes. Bones without a joint entry ride the pelvis.
+#[derive(Debug, Clone)]
+pub struct PaletteTopology {
+    parents: Vec<Option<usize>>,
+    order: Vec<usize>,
+    pivots: Vec<Vec3>,
+}
+
+impl PaletteTopology {
+    /// `rig` must already be validated.
+    pub fn new(rig: &RigSpec) -> Self {
+        let mut parents = rig.parent_table();
+        if let Some(pelvis) = pelvis_of(rig) {
+            let mut fixed: HashSet<usize> =
+                successors(Some(pelvis), |&c| parents[c]).collect();
+            fixed.extend(rig.joints.iter().map(|j| j.id));
+            for (b, parent) in parents.iter_mut().enumerate() {
+                if !fixed.contains(&b) {
+                    *parent = Some(pelvis);
+                }
+            }
+        }
+        let mut pivots = vec![Vec3::zero(); rig.canonical_bone_count];
+        for j in &rig.joints {
+            pivots[j.id] = Vec3(j.rest_pivot);
+        }
+        PaletteTopology {
+            order: parent_first_order(&parents),
+            parents,
+            pivots,
+        }
+    }
+
+    /// Parent-relative quaternion slerp plus linear motion of each joint pivot. Endpoints are
+    /// returned verbatim; in between, scale and shear are discarded.
+    pub fn interpolate(&self, a: &[Mat4], b: &[Mat4], t: f64) -> Vec<Mat4> {
+        let n = self.order.len();
+        if t <= 0.0 {
+            return a[..n].to_vec();
+        }
+        if t >= 1.0 {
+            return b[..n].to_vec();
+        }
+        let blend = |ma: &Mat4, mb: &Mat4, pivot: Vec3| {
+            let q = Quat::from_mat4_upper3x3(ma).slerp(Quat::from_mat4_upper3x3(mb), t);
+            let to = ma
+                .transform_point(pivot)
+                .lerp(mb.transform_point(pivot), t);
+            rigid_between(q, pivot, to)
+        };
+        let mut out = vec![Mat4::identity(); n];
+        for &i in &self.order {
+            let pivot = self.pivots[i];
+            out[i] = match self.parents[i] {
+                Some(p) => {
+                    let rel_a = a[i].mul(&a[p].rigid_inverse());
+                    let rel_b = b[i].mul(&b[p].rigid_inverse());
+                    blend(&rel_a, &rel_b, pivot).mul(&out[p])
+                }
+                None => blend(&a[i], &b[i], pivot),
+            };
+        }
+        out
+    }
+
+    /// Applies rest-frame `local` transforms on top of `base`, propagating them to child bones.
+    fn compose(&self, base: &[Mat4], local: &[Mat4]) -> Vec<Mat4> {
+        let mut out = base.to_vec();
+        for &b in &self.order {
+            let posed = match self.parents[b] {
+                Some(p) => base[b].mul(&base[p].rigid_inverse()).mul(&out[p]),
+                None => base[b],
+            };
+            out[b] = local[b].mul(&posed);
+        }
+        out
+    }
+}
+
+fn find_joint(rig: &RigSpec, names: &[&str]) -> Option<usize> {
+    rig.joints
+        .iter()
+        .find(|j| names.iter().any(|n| j.name.eq_ignore_ascii_case(n)))
+        .map(|j| j.id)
+}
+
+fn pelvis_of(rig: &RigSpec) -> Option<usize> {
+    rig.pelvis_bone
+        .or_else(|| find_joint(rig, &["Pelvis", "Hips", "Hip"]))
+}
+
+pub fn build_motion_frames(spec: &MotionSpec, rig: &RigSpec) -> Result<Vec<MotionFrame>> {
+    rig.validate()?;
+    match spec {
+        MotionSpec::Recorded {
+            path,
+            loop_clip,
+            max_frames,
+            override_dt,
+            filter_part_id,
+            filter_bone_count,
+        } => {
+            // Without filters this is `from_file`.
+            let clip = RecordedClip::from_file_filtered(
+                Path::new(path),
+                *filter_part_id,
+                *filter_bone_count,
+            )?;
+            ensure!(
+                clip.bone_count >= rig.canonical_bone_count,
+                "Recording {path} has {} bones, rig '{}' needs {}",
+                clip.bone_count,
+                rig.name,
+                rig.canonical_bone_count
+            );
+            recorded_frames(&clip, *loop_clip, *max_frames, *override_dt)
+                .with_context(|| format!("Recording {path}"))
+        }
+        MotionSpec::Procedural {
+            preset,
+            fps,
+            duration_sec,
+        } => procedural_frames(*preset, *fps, *duration_sec, rig),
+        MotionSpec::KeyPose { frames, fps } => key_pose_frames(frames, *fps, rig),
+        MotionSpec::StaticDump {
+            cs_t2_path,
+            fps,
+            frames,
+        } => {
+            check_fps(*fps)?;
+            ensure!(
+                (1..=MAX_FRAMES).contains(frames),
+                "Frame count {frames} out of range (1..={MAX_FRAMES})"
+            );
+            let palette = load_palette(cs_t2_path, rig.canonical_bone_count)?;
+            Ok((0..*frames)
+                .map(|i| MotionFrame {
+                    dt: 1.0 / fps,
+                    time_sec: i as f64 / fps,
+                    root: RootPose::identity(),
+                    palette: palette.clone(),
+                    is_party: rig.is_party,
+                })
+                .collect())
+        }
+        MotionSpec::GltfClip {
+            gltf_path,
+            clip_name,
+            fps,
+            duration_sec,
+            lock_xz,
+            a_pose_deg,
+        } => build_gltf_clip_sequence(
+            rig,
+            Path::new(gltf_path),
+            clip_name,
+            *fps,
+            *duration_sec,
+            *lock_xz,
+            *a_pose_deg,
+        ),
+        MotionSpec::GltfJumpSequence { config } => build_gltf_jump_sequence(rig, config),
+    }
+}
+
+pub(crate) fn check_fps(fps: f64) -> Result<()> {
+    ensure!(
+        fps.is_finite() && fps > 0.0,
+        "fps must be finite and > 0 (got {fps})"
+    );
+    Ok(())
+}
+
+/// Reads a raw 64B/bone palette dump and keeps the first `bones` matrices.
+fn load_palette(path: &str, bones: usize) -> Result<Vec<Mat4>> {
+    let bytes = fs::read(path).with_context(|| format!("Failed to read bone palette {path}"))?;
+    let mut palette =
+        Mat4::from_bytes_le(&bytes).with_context(|| format!("Invalid bone palette {path}"))?;
+    ensure!(
+        palette.len() >= bones,
+        "Bone palette {path} has {} bones, expected at least {bones}",
+        palette.len()
+    );
+    palette.truncate(bones);
+    Ok(palette)
+}
+
+fn recorded_frames(
+    clip: &RecordedClip,
+    loop_clip: bool,
+    max_frames: Option<usize>,
+    override_dt: Option<f64>,
+) -> Result<Vec<MotionFrame>> {
+    let src = &clip.frames;
+    ensure!(!src.is_empty(), "The ring contains no recorded frames");
+    if let Some(dt) = override_dt {
+        ensure!(
+            dt.is_finite() && dt > 0.0,
+            "override_dt must be finite and > 0 (got {dt})"
+        );
+    }
+    let total = match max_frames {
+        Some(m) if loop_clip => m,
+        Some(m) => m.min(src.len()),
+        None => src.len(),
+    };
+    ensure!(
+        (1..=MAX_FRAMES).contains(&total),
+        "Frame count {total} out of range (1..={MAX_FRAMES})"
+    );
+
+    let first = src[0].root;
+    let mut seam = first;
+    let mut out: Vec<MotionFrame> = Vec::with_capacity(total);
+    for i in 0..total {
+        let mut f = src[i % src.len()].clone();
+        let repeated = i >= src.len();
+        if repeated {
+            if i % src.len() == 0 {
+                seam = out[i - 1].root;
+            }
+            // Re-express the root path relative to where the previous cycle ended.
+            let turn = Mat4::from_root(Vec3::zero(), seam.facing_yaw - first.facing_yaw);
+            let offset = turn.transform_dir(f.root.world_pos.sub(first.world_pos));
+            f.root.world_pos = seam.world_pos.add(offset);
+            f.root.facing_yaw += seam.facing_yaw - first.facing_yaw;
+        }
+        if let Some(dt) = override_dt {
+            f.dt = dt;
+        }
+        if repeated || override_dt.is_some() {
+            f.time_sec = out.last().map_or(0.0, |p| p.time_sec + f.dt);
+        }
+        out.push(f);
+    }
+    Ok(out)
+}
+
+fn key_pose_frames(keys: &[KeyPoseFrame], fps: f64, rig: &RigSpec) -> Result<Vec<MotionFrame>> {
+    check_fps(fps)?;
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        bail!("KeyPose motion needs at least one key frame");
+    };
+    for (i, k) in keys.iter().enumerate() {
+        ensure!(
+            k.time_sec.is_finite()
+                && k.facing_yaw_deg.is_finite()
+                && k.root_pos.iter().all(|c| c.is_finite()),
+            "Key frame {i} has non-finite values"
+        );
+        ensure!(
+            i == 0 || k.time_sec > keys[i - 1].time_sec,
+            "Key frame {i} time {} is not after the previous key",
+            k.time_sec
+        );
+    }
+    let topo = PaletteTopology::new(rig);
+    let poses = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let palette = key_palette(k, rig, &topo).with_context(|| format!("Key frame {i}"))?;
+            let root = RootPose {
+                world_pos: Vec3(k.root_pos),
+                facing_yaw: k.facing_yaw_deg.to_radians(),
+                cb1_valid: true,
+            };
+            Ok((root, palette))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let steps = ((last.time_sec - first.time_sec) * fps - 1e-9).ceil().max(0.0) as usize;
+    ensure!(
+        steps < MAX_FRAMES,
+        "KeyPose motion is too long ({steps} frames, max {MAX_FRAMES})"
+    );
+    Ok((0..=steps)
+        .map(|i| {
+            let t = (first.time_sec + i as f64 / fps).min(last.time_sec);
+            let next = keys
+                .partition_point(|k| k.time_sec <= t)
+                .min(keys.len() - 1);
+            let prev = next.saturating_sub(1);
+            let span = keys[next].time_sec - keys[prev].time_sec;
+            let u = if span > 0.0 {
+                (t - keys[prev].time_sec) / span
+            } else {
+                0.0
+            };
+            let ((root_a, pal_a), (root_b, pal_b)) = (&poses[prev], &poses[next]);
+            MotionFrame {
+                dt: 1.0 / fps,
+                time_sec: i as f64 / fps,
+                root: root_a.lerp(root_b, u),
+                palette: topo.interpolate(pal_a, pal_b, u),
+                is_party: rig.is_party,
+            }
+        })
+        .collect())
+}
+
+fn key_palette(key: &KeyPoseFrame, rig: &RigSpec, topo: &PaletteTopology) -> Result<Vec<Mat4>> {
+    let n = rig.canonical_bone_count;
+    let base = match &key.palette_path {
+        Some(path) => load_palette(path, n)?,
+        None => vec![Mat4::identity(); n],
+    };
+    if key.bone_rotations_deg.is_empty() {
+        return Ok(base);
+    }
+    let joints = rig.joint_map();
+    let mut local = vec![Mat4::identity(); n];
+    for e in &key.bone_rotations_deg {
+        let bone = e.bone;
+        ensure!(bone < n, "Rotation bone {bone} out of range (bone count {n})");
+        let axis = Vec3(e.axis);
+        ensure!(
+            axis.is_finite() && axis.len() > 1e-9 && e.angle_deg.is_finite(),
+            "Rotation of bone {bone} needs a non-zero axis and a finite angle"
+        );
+        let pivot = e
+            .pivot
+            .or_else(|| joints.get(&bone).map(|j| j.rest_pivot))
+            .with_context(|| format!("Bone {bone} has no joint entry, so `pivot` is required"))?;
+        let pivot = Vec3(pivot);
+        ensure!(
+            pivot.is_finite(),
+            "Rotation of bone {bone} has a non-finite pivot"
+        );
+        let rot = Mat4::rot_about_pivot(axis, e.angle_deg.to_radians(), pivot);
+        local[bone] = local[bone].mul(&rot);
+    }
+    Ok(topo.compose(&base, &local))
+}
+
+// ---- Procedural motion -------------------------------------------------------------------
+
+const GRAVITY: f64 = 9.81;
+const JUMP_HEIGHT: f64 = 0.35;
+const CROUCH_SEC: f64 = 0.30;
+const CROUCH_DEPTH: f64 = 0.16;
+/// Time from touchdown to the deepest landing compression.
+const LANDING_TAU: f64 = 0.12;
+const JUMP_SEC: f64 = 2.0;
+
+const WALK_SPEED: f64 = 1.25;
+const STRIDE_LEN: f64 = 1.30;
+const WALK_RAMP_SEC: f64 = 0.4;
+
+/// Thigh and shin are assumed equally long when bending the knees.
+const LEG_SEGMENT: f64 = 0.43;
+
+// JumpWalkTurn timeline.
+const COMBO_JUMP_AT: f64 = 0.3;
+const COMBO_WALK_AT: f64 = 1.9;
+const COMBO_WALK_SEC: f64 = 1.8;
+const COMBO_TURN_AT: f64 = COMBO_WALK_AT + COMBO_WALK_SEC;
+const COMBO_TURN_SEC: f64 = 1.5;
+const COMBO_SEC: f64 = 6.0;
+
+pub(crate) fn smoothstep(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+fn smootherstep(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// Integral of `smoothstep(x / ramp)` for `x` from 0 to `t`.
+fn smoothstep_integral(t: f64, ramp: f64) -> f64 {
+    if t <= 0.0 {
+        0.0
+    } else if t < ramp {
+        let u = t / ramp;
+        ramp * (u * u * u - 0.5 * u * u * u * u)
+    } else {
+        t - 0.5 * ramp
+    }
+}
+
+/// Additive body pose. Angles are degrees; triples are `[pitch, yaw, roll]` about +X, +Y, +Z,
+/// so positive pitch leans the torso forward and swings a leg backward.
+#[derive(Debug, Clone, Copy, Default)]
+struct BodyPose {
+    root_pos: Vec3,
+    yaw_rad: f64,
+    pelvis_shift: Vec3,
+    pelvis: [f64; 3],
+    /// Applied at each spine joint and the chest.
+    spine: [f64; 3],
+    /// Applied at both the neck and the head.
+    head: [f64; 3],
+    /// Pitch, `[left, right]`.
+    thigh: [f64; 2],
+    shin: [f64; 2],
+}
+
+impl BodyPose {
+    fn sample(preset: ProceduralMotion, t: f64, duration: f64) -> BodyPose {
+        let mut p = BodyPose::default();
+        match preset {
+            ProceduralMotion::Idle => p.add_idle(t),
+            ProceduralMotion::Jump => p.add_jump(t),
+            ProceduralMotion::Walk => p.add_walk(t, None),
+            ProceduralMotion::Turn360 => p.add_turn(t / duration),
+            ProceduralMotion::JumpWalkTurn => {
+                p.add_jump(t - COMBO_JUMP_AT);
+                p.add_walk(t - COMBO_WALK_AT, Some(COMBO_WALK_SEC));
+                p.add_turn((t - COMBO_TURN_AT) / COMBO_TURN_SEC);
+            }
+        }
+        p
+    }
+
+    /// Breathing plus a slow weight shift.
+    fn add_idle(&mut self, t: f64) {
+        let breath = 0.5 - 0.5 * (TAU * 0.25 * t).cos();
+        let sway = (TAU * 0.125 * t).sin();
+        self.spine[0] -= 0.6 * breath;
+        self.head[0] += 0.6 * breath;
+        self.pelvis_shift = self.pelvis_shift.add(Vec3::new(0.006 * sway, 0.0, 0.0));
+        self.spine[2] += 0.3 * sway;
+    }
+
+    /// Crouch, constant-acceleration push-off, ballistic flight, damped landing. Vertical
+    /// velocity is continuous across every phase.
+    fn add_jump(&mut self, t: f64) {
+        if t <= 0.0 {
+            return;
+        }
+        let v0 = (2.0 * GRAVITY * JUMP_HEIGHT).sqrt();
+        let takeoff = CROUCH_SEC + 2.0 * CROUCH_DEPTH / v0;
+        let touchdown = takeoff + 2.0 * v0 / GRAVITY;
+
+        let (mut drop, mut height, mut air) = (0.0, 0.0, 0.0);
+        if t < CROUCH_SEC {
+            drop = CROUCH_DEPTH * smoothstep(t / CROUCH_SEC);
+        } else if t < takeoff {
+            let u = (t - CROUCH_SEC) / (takeoff - CROUCH_SEC);
+            drop = CROUCH_DEPTH * (1.0 - u * u);
+        } else if t < touchdown {
+            let f = t - takeoff;
+            height = v0 * f - 0.5 * GRAVITY * f * f;
+            air = (PI * f / (touchdown - takeoff)).sin().powi(2);
+        } else {
+            let l = t - touchdown;
+            drop = v0 * l * (-l / LANDING_TAU).exp();
+        }
+
+        let lean = drop / CROUCH_DEPTH;
+        let knee = (1.0 - drop / (2.0 * LEG_SEGMENT))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        self.root_pos = self.root_pos.add(Vec3::new(0.0, height, 0.0));
+        self.pelvis_shift = self
+            .pelvis_shift
+            .add(Vec3::new(0.0, -drop, -0.04 * lean));
+        self.pelvis[0] += 8.0 * lean;
+        self.spine[0] += 5.0 * lean - 2.0 * air;
+        self.head[0] += -8.0 * lean + 2.0 * air;
+        for side in 0..2 {
+            // Cancel the pelvis pitch so that the feet stay under the body.
+            self.thigh[side] -= knee + 8.0 * lean + 18.0 * air;
+            self.shin[side] += 2.0 * knee + 35.0 * air;
+        }
+    }
+
+    /// Eases in from standing, and back to standing at `end` when given. The stride phase follows
+    /// the travelled distance.
+    fn add_walk(&mut self, t: f64, end: Option<f64>) {
+        if t <= 0.0 {
+            return;
+        }
+        let ramp = WALK_RAMP_SEC;
+        let braking = end.map_or(0.0, |e| (t - (e - ramp)).max(0.0));
+        let gait = smoothstep(t / ramp) - smoothstep(braking / ramp);
+        let dist = WALK_SPEED * (smoothstep_integral(t, ramp) - smoothstep_integral(braking, ramp));
+        // Left leg passes the body swinging forward at phase 0 and is furthest ahead at PI/2.
+        let (s, c) = (TAU * dist / STRIDE_LEN).sin_cos();
+
+        self.root_pos = self.root_pos.add(Vec3::new(0.0, 0.0, dist));
+        // Highest over the supporting leg, and shifted toward it.
+        self.pelvis_shift = self.pelvis_shift.add(Vec3::new(
+            0.015 * c * gait,
+            -0.025 * s * s * gait,
+            0.0,
+        ));
+        self.pelvis[1] += 5.0 * s * gait;
+        self.pelvis[2] += 2.5 * c * gait;
+        self.spine[1] -= 3.0 * s * gait;
+        self.spine[2] -= 0.8 * c * gait;
+        self.head[1] += 2.0 * s * gait;
+        self.thigh[0] -= 22.0 * s * gait;
+        self.thigh[1] += 22.0 * s * gait;
+        self.shin[0] += 40.0 * (0.5 + 0.5 * c).powi(2) * gait;
+        self.shin[1] += 40.0 * (0.5 - 0.5 * c).powi(2) * gait;
+    }
+
+    fn add_turn(&mut self, u: f64) {
+        self.yaw_rad += TAU * smootherstep(u);
+    }
+}
+
+struct BodyBones {
+    pelvis: Option<usize>,
+    spine: Vec<usize>,
+    head: Vec<usize>,
+    thigh: [Option<usize>; 2],
+    shin: [Option<usize>; 2],
+}
+
+impl BodyBones {
+    fn from_rig(rig: &RigSpec) -> Self {
+        let listed = |id: &usize| rig.joints.iter().any(|j| j.id == *id);
+        let find = |names: &[&str]| find_joint(rig, names);
+        let distinct = |bones: [Option<usize>; 3]| {
+            let mut out: Vec<usize> = Vec::new();
+            for b in bones.into_iter().flatten() {
+                if !out.contains(&b) {
+                    out.push(b);
+                }
+            }
+            out
+        };
+        BodyBones {
+            pelvis: pelvis_of(rig),
+            spine: distinct([
+                find(&["Spine1", "Spine"]),
+                find(&["Spine2"]),
+                rig.chest_bone.filter(listed).or_else(|| find(&["Chest"])),
+            ]),
+            head: distinct([
+                find(&["Neck"]),
+                rig.head_bone.filter(listed).or_else(|| find(&["Head"])),
+                None,
+            ]),
+            thigh: [find(&["Thigh_L"]), find(&["Thigh_R"])],
+            shin: [
+                find(&["Shin_L", "Calf_L", "Knee_L"]),
+                find(&["Shin_R", "Calf_R", "Knee_R"]),
+            ],
+        }
+    }
+
+    fn palette(&self, pose: &BodyPose, topo: &PaletteTopology) -> Vec<Mat4> {
+        let rest = vec![Mat4::identity(); topo.order.len()];
+        let mut local = rest.clone();
+        let mut set = |bone: usize, [pitch, yaw, roll]: [f64; 3], shift: Vec3| {
+            let axis = |x, y, z, deg: f64| {
+                Quat::from_axis_angle(Vec3::new(x, y, z), deg.to_radians())
+            };
+            let q = axis(0.0, 1.0, 0.0, yaw)
+                .mul(axis(1.0, 0.0, 0.0, pitch))
+                .mul(axis(0.0, 0.0, 1.0, roll));
+            let pivot = topo.pivots[bone];
+            local[bone] = rigid_between(q, pivot, pivot.add(shift));
+        };
+        if let Some(b) = self.pelvis {
+            set(b, pose.pelvis, pose.pelvis_shift);
+        }
+        for &b in &self.spine {
+            set(b, pose.spine, Vec3::zero());
+        }
+        for &b in &self.head {
+            set(b, pose.head, Vec3::zero());
+        }
+        for (bones, pitch) in [(self.thigh, pose.thigh), (self.shin, pose.shin)] {
+            for (bone, deg) in bones.into_iter().zip(pitch) {
+                if let Some(b) = bone {
+                    set(b, [deg, 0.0, 0.0], Vec3::zero());
+                }
+            }
+        }
+        topo.compose(&rest, &local)
+    }
+}
+
+fn procedural_frames(
+    preset: ProceduralMotion,
+    fps: f64,
+    duration: f64,
+    rig: &RigSpec,
+) -> Result<Vec<MotionFrame>> {
+    check_fps(fps)?;
+    ensure!(
+        duration.is_finite() && duration > 0.0,
+        "duration_sec must be finite and > 0 (got {duration})"
+    );
+    let count = ((duration * fps).round() as usize).max(1);
+    ensure!(
+        count <= MAX_FRAMES,
+        "Procedural motion is too long ({count} frames, max {MAX_FRAMES})"
+    );
+    let natural = match preset {
+        ProceduralMotion::Jump => JUMP_SEC,
+        ProceduralMotion::JumpWalkTurn => COMBO_SEC,
+        _ => 0.0,
+    };
+    let rate = (natural / duration).max(1.0);
+
+    let topo = PaletteTopology::new(rig);
+    let bones = BodyBones::from_rig(rig);
+    Ok((0..count)
+        .map(|i| {
+            let time_sec = i as f64 / fps;
+            let pose = BodyPose::sample(preset, time_sec * rate, duration);
+            let mut world_pos = pose.root_pos;
+            if bones.pelvis.is_none() {
+                world_pos = world_pos.add(pose.pelvis_shift);
+            }
+            MotionFrame {
+                dt: 1.0 / fps,
+                time_sec,
+                root: RootPose {
+                    world_pos,
+                    facing_yaw: pose.yaw_rad,
+                    cb1_valid: true,
+                },
+                palette: bones.palette(&pose, &topo),
+                is_party: rig.is_party,
+            }
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_vec(a: Vec3, b: Vec3, eps: f64) {
+        assert!(a.sub(b).len() < eps, "{a:?} != {b:?}");
+    }
+
+    fn assert_mat(a: &Mat4, b: &Mat4, eps: f64) {
+        for (x, y) in a.r.iter().flatten().zip(b.r.iter().flatten()) {
+            assert!((x - y).abs() < eps, "{a:?} != {b:?}");
+        }
+    }
+
+    fn assert_orthonormal(m: &Mat4) {
+        assert!(m.r.iter().flatten().all(|v| v.is_finite()), "{m:?}");
+        let (x, y, z) = (m.row3(0), m.row3(1), m.row3(2));
+        for (v, expected) in [
+            (x.dot(x), 1.0),
+            (y.dot(y), 1.0),
+            (z.dot(z), 1.0),
+            (x.dot(y), 0.0),
+            (y.dot(z), 0.0),
+            (z.dot(x), 0.0),
+            (x.cross(y).dot(z), 1.0),
+        ] {
+            assert!((v - expected).abs() < 1e-9, "not orthonormal: {m:?}");
+        }
+    }
+
+    /// Every value except the yaw is exactly representable as `f32`.
+    fn clip(range: std::ops::Range<usize>, bone_count: usize) -> RecordedClip {
+        RecordedClip {
+            part_id: 2,
+            bone_count,
+            capacity: 0,
+            total_written: 0,
+            frames: range
+                .map(|i| {
+                    let f = i as f64;
+                    MotionFrame {
+                        dt: 1.0 / 64.0 + (i % 4) as f64 / 1024.0,
+                        time_sec: f / 64.0,
+                        root: RootPose {
+                            world_pos: Vec3::new(f * 0.25, 1.5, f * -0.5),
+                            facing_yaw: 3.0 * (f * 0.05).sin(),
+                            cb1_valid: true,
+                        },
+                        palette: (0..bone_count)
+                            .map(|b| Mat4::translation(Vec3::new(f, b as f64, 0.5)))
+                            .collect(),
+                        is_party: i % 2 == 1,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn slot_offset(slot: usize) -> usize {
+        APMR_GLOBAL_HDR_BYTES + slot * APMR_FRAME_STRIDE
+    }
+
+    fn procedural(preset: ProceduralMotion, duration_sec: f64, rig: &RigSpec) -> Vec<MotionFrame> {
+        let spec = MotionSpec::Procedural {
+            preset,
+            fps: 60.0,
+            duration_sec,
+        };
+        build_motion_frames(&spec, rig).unwrap()
+    }
+
+    #[test]
+    fn apmr_wraparound_roundtrip() {
+        let src = clip(150..450, 3);
+        let bytes = src.to_ring_bytes(300, 450).unwrap();
+        // TOTAL_REQ_B in the recorder shader.
+        assert_eq!(bytes.len(), 4_934_464);
+        let header: Vec<u32> = (0..9).map(|i| u32_at(&bytes, i * 4)).collect();
+        assert_eq!(header, [0x524D_5041, 1, 300, 3, 256, 16448, 150, 450, 2]);
+        // Slot 0 was overwritten by frame 300; slot 150 holds the oldest frame.
+        assert_eq!(u32_at(&bytes, slot_offset(0)), 300);
+        assert_eq!(u32_at(&bytes, slot_offset(150)), 150);
+        // Unused bones are written as identity.
+        let unused = slot_offset(0) + APMR_FRAME_HDR_BYTES + 3 * 64;
+        assert_eq!(
+            Mat4::from_bytes_le(&bytes[unused..unused + 64]).unwrap(),
+            [Mat4::identity()]
+        );
+
+        let back = RecordedClip::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            (back.part_id, back.bone_count, back.capacity, back.total_written),
+            (2, 3, 300, 450)
+        );
+        assert_eq!(back.frames.len(), 300);
+        for (a, b) in src.frames.iter().zip(&back.frames) {
+            assert_eq!((a.dt, a.time_sec), (b.dt, b.time_sec));
+            assert_eq!(a.root.world_pos, b.root.world_pos);
+            assert!((a.root.facing_yaw - b.root.facing_yaw).abs() < 1e-6);
+            assert_eq!(a.palette, b.palette);
+            assert_eq!(a.is_party, b.is_party);
+            assert!(b.root.cb1_valid);
+        }
+
+        // A clip holding the whole session writes the same ring.
+        assert_eq!(clip(0..450, 3).to_ring_bytes(300, 450).unwrap(), bytes);
+    }
+
+    #[test]
+    fn apmr_partial_ring_and_validation() {
+        let src = clip(0..3, 2);
+        let bytes = src.to_ring_bytes(8, 3).unwrap();
+        let back = RecordedClip::from_bytes(&bytes).unwrap();
+        assert_eq!(back.frames.len(), 3);
+        assert_eq!(back.frames[2].palette, src.frames[2].palette);
+        assert!(src.to_ring_bytes(8, 4).is_err());
+        assert!(src.to_ring_bytes(0, 0).is_err());
+
+        assert!(RecordedClip::from_bytes(&bytes[..40]).is_err());
+        assert!(RecordedClip::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        // magic, version, capacity, bone_count, max_bones, frame_stride, write_head
+        for off in (0..28).step_by(4) {
+            let mut bad = bytes.clone();
+            put_words(&mut bad, off, &[9999]);
+            assert!(RecordedClip::from_bytes(&bad).is_err(), "offset {off}");
+        }
+    }
+
+    #[test]
+    fn apmr_sanitizes_bad_frames() {
+        let nan = f32::NAN.to_bits();
+        let mut bytes = clip(0..4, 1).to_ring_bytes(4, 4).unwrap();
+        // Frame 0: no cb1. Frame 2: NaN dt, NaN position, zero facing, NaN matrix.
+        put_words(&mut bytes, slot_offset(0) + 12, &[0]);
+        put_words(&mut bytes, slot_offset(2) + 4, &[nan]);
+        put_words(&mut bytes, slot_offset(2) + 16, &[nan]);
+        put_words(&mut bytes, slot_offset(2) + 32, &[0, 0]);
+        put_words(&mut bytes, slot_offset(2) + 64, &[nan]);
+        let f = RecordedClip::from_bytes(&bytes).unwrap().frames;
+        assert!(!f[0].root.cb1_valid);
+        assert_eq!(f[0].root.world_pos, f[1].root.world_pos);
+        assert_eq!(f[0].root.facing_yaw, f[1].root.facing_yaw);
+        assert_eq!(f[2].dt, FALLBACK_DT);
+        assert_eq!(f[2].root, f[1].root);
+        assert_eq!(f[2].palette, [Mat4::identity()]);
+        assert_eq!(f[3].root.world_pos, Vec3::new(0.75, 1.5, -1.5));
+    }
+
+    #[test]
+    fn apmr_multi_model_filtered_extracts_longest_run() {
+        // Frames 5..14 in a ring of 9, so the wanted run (frames 7..11) wraps around.
+        let src = clip(5..14, 104);
+        let mut bytes = src.to_ring_bytes(9, 14).unwrap();
+        let models = [
+            (99, 69),
+            (99, 69),
+            (1, 100),
+            (1, 100),
+            (1, 100),
+            (1, 100),
+            (99, 104),
+            (1, 100),
+            (1, 100),
+        ];
+        for (i, (part, bones)) in models.into_iter().enumerate() {
+            let base = slot_offset((5 + i) % 9);
+            put_words(&mut bytes, base + 28, &[bones]);
+            put_words(&mut bytes, base + 48, &[part]);
+        }
+
+        for (part, bones) in [(Some(1), Some(100)), (Some(1), None), (None, Some(100))] {
+            let run = RecordedClip::from_bytes_filtered(&bytes, part, bones).unwrap();
+            assert_eq!((run.part_id, run.bone_count), (1, 100));
+            assert_eq!(run.frames.len(), 4);
+            for (a, b) in src.frames[2..6].iter().zip(&run.frames) {
+                assert_eq!(a.time_sec, b.time_sec);
+                assert_eq!(a.root.world_pos, b.root.world_pos);
+                assert_eq!(a.palette[..100], b.palette[..]);
+            }
+        }
+        // Part 99 has two runs with different bone counts; the longer one wins.
+        let run = RecordedClip::from_bytes_filtered(&bytes, Some(99), None).unwrap();
+        assert_eq!((run.bone_count, run.frames.len()), (69, 2));
+
+        // Without a filter a mixed ring stays an error.
+        assert!(RecordedClip::from_bytes(&bytes).is_err());
+        assert!(RecordedClip::from_bytes_filtered(&bytes, None, None).is_err());
+        let err = RecordedClip::from_bytes_filtered(&bytes, Some(1), Some(69)).unwrap_err();
+        assert!(err.to_string().contains("{(1, 100), (99, 69), (99, 104)}"), "{err}");
+    }
+
+    #[test]
+    fn root_lerp_takes_short_way() {
+        let at = |deg: f64| RootPose {
+            world_pos: Vec3::new(deg, 0.0, 0.0),
+            facing_yaw: deg.to_radians(),
+            cb1_valid: true,
+        };
+        let mid = at(170.0).lerp(&at(-170.0), 0.5);
+        let [fx, fz] = mid.facing_xz();
+        assert!(fx.abs() < 1e-6 && (fz + 1.0).abs() < 1e-6);
+        assert_eq!(mid.world_pos, Vec3::zero());
+        assert_mat(
+            &at(170.0).lerp(&at(-170.0), 1.0).to_mat4(),
+            &at(-170.0).to_mat4(),
+            1e-12,
+        );
+    }
+
+    #[test]
+    fn procedural_palettes_are_orthonormal() {
+        for name in [
+            "humanoid_174_world",
+            "humanoid_155_party",
+            "humanoid_100_world",
+        ] {
+            let rig = RigSpec::from_preset(name).unwrap();
+            for preset in [
+                ProceduralMotion::Idle,
+                ProceduralMotion::Jump,
+                ProceduralMotion::Walk,
+                ProceduralMotion::Turn360,
+                ProceduralMotion::JumpWalkTurn,
+            ] {
+                let frames = procedural(preset, 6.0, &rig);
+                assert_eq!(frames.len(), 360);
+                for f in &frames {
+                    assert_eq!(f.palette.len(), rig.canonical_bone_count);
+                    assert!(f.root.world_pos.is_finite() && f.root.facing_yaw.is_finite());
+                    assert_eq!(f.is_party, rig.is_party);
+                    f.palette.iter().for_each(assert_orthonormal);
+                }
+                // Every preset starts from the rest pose.
+                assert_eq!(frames[0].root.world_pos, Vec3::zero());
+                for m in &frames[0].palette {
+                    assert_mat(m, &Mat4::identity(), 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn procedural_root_paths() {
+        let rig = RigSpec::humanoid_174_world();
+        let peak = |frames: &[MotionFrame]| {
+            frames
+                .iter()
+                .map(|f| f.root.world_pos.0[1])
+                .fold(0.0, f64::max)
+        };
+
+        let jump = procedural(ProceduralMotion::Jump, 4.0, &rig);
+        assert!((peak(&jump) - JUMP_HEIGHT).abs() < 0.002);
+        assert_eq!(jump.last().unwrap().root.world_pos, Vec3::zero());
+        let lowest = jump
+            .iter()
+            .map(|f| f.palette[1].transform_point(Vec3::new(0.0, 0.98, 0.0)).0[1] - 0.98)
+            .fold(0.0, f64::min);
+        assert!((lowest + CROUCH_DEPTH).abs() < 0.01, "crouch {lowest}");
+
+        let walk = procedural(ProceduralMotion::Walk, 4.0, &rig);
+        for w in walk.windows(2) {
+            assert!(w[1].root.world_pos.0[2] >= w[0].root.world_pos.0[2]);
+        }
+        let expected = WALK_SPEED * (239.0 / 60.0 - 0.5 * WALK_RAMP_SEC);
+        assert!((walk.last().unwrap().root.world_pos.0[2] - expected).abs() < 1e-9);
+
+        let turn = procedural(ProceduralMotion::Turn360, 4.0, &rig);
+        assert!((turn.last().unwrap().root.facing_yaw - TAU).abs() < 1e-3);
+        assert!((turn[120].root.facing_yaw - PI).abs() < 1e-9);
+
+        let combo = procedural(ProceduralMotion::JumpWalkTurn, 6.0, &rig);
+        let end = combo.last().unwrap().root;
+        assert!((peak(&combo) - JUMP_HEIGHT).abs() < 0.002);
+        assert!((end.facing_yaw - TAU).abs() < 1e-9);
+        let expected = WALK_SPEED * (COMBO_WALK_SEC - WALK_RAMP_SEC);
+        assert_vec(end.world_pos, Vec3::new(0.0, 0.0, expected), 1e-9);
+    }
+
+    #[test]
+    fn key_pose_slerp_stays_rigid_and_connected() {
+        let rig = RigSpec::humanoid_174_world();
+        let json = r#"{ "type": "key_pose", "fps": 2, "frames": [
+            { "time_sec": 0, "root_pos": [0, 0, 0], "facing_yaw_deg": 0 },
+            { "time_sec": 1, "root_pos": [2, 0, 4], "facing_yaw_deg": 90, "bone_rotations_deg": [
+                { "bone": 1, "axis": [0, 1, 0], "angle_deg": 120 },
+                { "bone": 4, "axis": [1, 0.3, 0], "angle_deg": 90 }
+            ] }
+        ] }"#;
+        let spec: MotionSpec = serde_json::from_str(json).unwrap();
+        let frames = build_motion_frames(&spec, &rig).unwrap();
+        assert_eq!(frames.len(), 3);
+        let mid = &frames[1];
+        mid.palette.iter().for_each(assert_orthonormal);
+        assert_vec(mid.root.world_pos, Vec3::new(1.0, 0.0, 2.0), 1e-12);
+        assert!((mid.root.facing_yaw - PI / 4.0).abs() < 1e-12);
+
+        let angle = |m: &Mat4| Quat::from_mat4_upper3x3(m).angle_rad();
+        assert!((angle(&mid.palette[1]) - PI / 3.0).abs() < 1e-9);
+        let chest_rel = mid.palette[4].mul(&mid.palette[3].rigid_inverse());
+        assert!((angle(&chest_rel) - PI / 4.0).abs() < 1e-9);
+        // The chest stays attached to the spine, the breast to the chest.
+        for (bone, parent) in [(4, 3), (70, 4)] {
+            let pivot = Vec3(rig.joint_map()[&bone].rest_pivot);
+            assert_vec(
+                mid.palette[bone].transform_point(pivot),
+                mid.palette[parent].transform_point(pivot),
+                1e-9,
+            );
+        }
+        // Bones without a joint entry ride the pelvis.
+        assert_mat(&mid.palette[50], &mid.palette[1], 1e-9);
+    }
+
+    #[test]
+    fn key_pose_rejects_bad_keys() {
+        let rig = RigSpec::humanoid_174_world();
+        let key = |time_sec: f64, bone: usize| KeyPoseFrame {
+            time_sec,
+            root_pos: [0.0; 3],
+            facing_yaw_deg: 0.0,
+            palette_path: None,
+            bone_rotations_deg: vec![BoneRotEntry {
+                bone,
+                axis: [1.0, 0.0, 0.0],
+                angle_deg: 10.0,
+                pivot: None,
+            }],
+        };
+        assert_eq!(key_pose_frames(&[key(0.0, 1)], 60.0, &rig).unwrap().len(), 1);
+        assert!(key_pose_frames(&[], 60.0, &rig).is_err());
+        assert!(key_pose_frames(&[key(0.0, 1)], 0.0, &rig).is_err());
+        assert!(key_pose_frames(&[key(1.0, 1), key(1.0, 1)], 60.0, &rig).is_err());
+        // Out of range, and no joint entry to take the pivot from.
+        assert!(key_pose_frames(&[key(0.0, 174)], 60.0, &rig).is_err());
+        assert!(key_pose_frames(&[key(0.0, 50)], 60.0, &rig).is_err());
+    }
+
+    #[test]
+    fn spec_json_defaults() {
+        let spec: MotionSpec =
+            serde_json::from_str(r#"{ "type": "procedural", "preset": "turn360" }"#).unwrap();
+        let MotionSpec::Procedural {
+            preset,
+            fps,
+            duration_sec,
+        } = spec
+        else {
+            panic!("wrong variant: {spec:?}");
+        };
+        assert_eq!(preset, ProceduralMotion::Turn360);
+        assert_eq!((fps, duration_sec), (60.0, 4.0));
+        assert_eq!(
+            serde_json::to_string(&ProceduralMotion::JumpWalkTurn).unwrap(),
+            "\"jump_walk_turn\""
+        );
+    }
+
+    #[test]
+    fn gltf_spec_json_defaults() {
+        let spec: MotionSpec = serde_json::from_str(
+            r#"{ "type": "gltf_clip", "gltf_path": "a.gltf", "clip_name": "Idle_Loop" }"#,
+        )
+        .unwrap();
+        let MotionSpec::GltfClip {
+            fps,
+            duration_sec,
+            lock_xz,
+            a_pose_deg,
+            ..
+        } = spec
+        else {
+            panic!("wrong variant: {spec:?}");
+        };
+        assert_eq!((fps, duration_sec, lock_xz), (60.0, None, true));
+        assert_eq!(a_pose_deg, 35.42);
+
+        // Integers must be accepted for the flattened float fields too.
+        let json = r#"{ "type": "gltf_jump_sequence", "repeats": 3, "fps": 30 }"#;
+        let spec: MotionSpec = serde_json::from_str(json).unwrap();
+        let back: MotionSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        for spec in [spec, back] {
+            let MotionSpec::GltfJumpSequence { config } = spec else {
+                panic!("wrong variant: {spec:?}");
+            };
+            assert_eq!((config.repeats, config.fps), (3, 30.0));
+            assert_eq!((config.peak_height_m, config.lock_xz), (0.26, true));
+        }
+    }
+
+    #[test]
+    fn recorded_loop_and_static_dump() {
+        let mut rig = RigSpec::humanoid_100_world();
+        rig.canonical_bone_count = 100;
+        let mut src = clip(0..3, 100);
+        for (i, f) in src.frames.iter_mut().enumerate() {
+            f.root.world_pos = Vec3::new(0.0, 0.0, i as f64 * 0.5);
+            f.root.facing_yaw = 0.0;
+        }
+        let tmp = |name: &str| {
+            std::env::temp_dir().join(format!("apmi_motion_{}_{name}", std::process::id()))
+        };
+        let (ring, dump) = (tmp("ring.bin"), tmp("cs_t2.buf"));
+        fs::write(&ring, src.to_ring_bytes(4, 3).unwrap()).unwrap();
+        fs::write(&dump, Mat4::to_bytes_le(&src.frames[1].palette)).unwrap();
+        let looped = build_motion_frames(
+            &MotionSpec::Recorded {
+                path: ring.display().to_string(),
+                loop_clip: true,
+                max_frames: Some(7),
+                override_dt: Some(0.02),
+                filter_part_id: None,
+                filter_bone_count: None,
+            },
+            &rig,
+        );
+        let still = build_motion_frames(
+            &MotionSpec::StaticDump {
+                cs_t2_path: dump.display().to_string(),
+                fps: 30.0,
+                frames: 5,
+            },
+            &rig,
+        );
+        fs::remove_file(&ring).unwrap();
+        fs::remove_file(&dump).unwrap();
+
+        let looped = looped.unwrap();
+        let z: Vec<f64> = looped.iter().map(|f| f.root.world_pos.0[2]).collect();
+        assert_eq!(z, [0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0]);
+        assert_eq!(looped[4].palette, src.frames[1].palette);
+        assert!((looped[6].time_sec - 0.12).abs() < 1e-12);
+        assert!(looped.iter().all(|f| f.dt == 0.02));
+
+        let still = still.unwrap();
+        assert_eq!(still.len(), 5);
+        assert!(still.iter().all(|f| f.palette == src.frames[1].palette));
+    }
+}
