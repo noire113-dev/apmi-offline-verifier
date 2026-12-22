@@ -15,7 +15,25 @@
   5. Per-frame `vs-cb1` root translation/yaw patching + optional `camera_follow_root_y` + dynamic Face SDF `head_forward`/`head_right`.
   6. Freeze posed VB0 → AA render (`none`/`ssaa2x`/`ssaa4x`/`taa`/`dlaa`/`dlss-*`) + GPU `run_ingame_post` → PNG + CSV telemetry.
 
-**100% Character-Agnostic**: Zero character-specific bone IDs are hardcoded in the physics, retargeting, or GPU skinning core. Any character works by supplying a JSON `RigSpec`.
+**100% Character-Agnostic**: Zero game-character bone IDs or presets are hardcoded in this repository. Any character works by supplying a custom JSON `RigSpec` (`examples/rig.example.json` shows the exact format).
+
+---
+
+## 1.5 Built-In & Bundled Motions (Ready Out-of-the-Box — No External Downloads Needed!)
+You do **NOT** need to search for or download external animations to test physics or skinning. Three motion sets ship directly inside this repo/binary:
+
+1. **Bundled CC0 1.0 glTF 2.0 7-Clip Motion Pack** — [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) + `.bin` (`380 KB`, Quaternius Universal Animation Library, CC0 1.0 Public Domain):
+   - **`Idle_Loop`** — standing idle breathing/sway (loops automatically)
+   - **`Walk_Loop`** — full humanoid walk cycle (loops automatically)
+   - **`Sprint_Loop`** — fast running cycle (loops automatically)
+   - **`Jump_Start`** — takeoff crouch & launch
+   - **`Jump_Loop`** — mid-air loop
+   - **`Jump_Land`** — landing impact crouch & recovery
+   - **`Dance_Loop`** — rhythmic upper/lower-body dance (great for lateral & torsional spring QA)
+2. **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**:
+   - Uses `assets/motions/cc0_quaternius/apmi_cc0_core7.gltf` by default and automatically crossfades **`Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y arc) → Jump_Land → Idle_Loop`**, feeding vertical jump acceleration to both CPU `SpringBone` and GPU `physics_cs`.
+3. **Built-In Procedural Motions (`"type": "procedural"`, zero files required)**:
+   - **`idle`**, **`jump`**, **`walk`**, **`turn360`**, **`jump_walk_turn`** (pure analytic root & torso/pelvis motion for fast headless physics tests).
 
 ---
 
@@ -63,7 +81,7 @@ cargo build --release
 - **glTF 2.0 Retargeting Conventions**:
   - Bundled CC0 1.0 asset [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) (`380 KB`) contains 7 clips:
     `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`.
-  - Automatically applies full `Rig → root(-90° X) → DEF-hips` FK, Mirror-X conjugation (`+X left → -X left`), A-pose ↔ T-pose arm bind offset (`a_pose_deg`, default `35.42°`), and **Swing-Twist Decomposition** on any joint whose name contains `twist` (case-insensitive, keeping 100% of limb swing + 50% axial twist).
+  - Automatically applies full `Rig → root(-90° X) → DEF-hips` FK, Mirror-X conjugation (`+X left → -X left`), A-pose ↔ T-pose arm bind offset (`a_pose_deg`, default `35.0°`), and **Swing-Twist Decomposition** on any joint whose name contains `twist` (case-insensitive, keeping 100% of limb swing + 50% axial twist).
   - Spring-chain bones listed in `RigSpec.chains` are **never overwritten** by glTF motion — they stay free for `SpringBoneSolver`.
 
 ---
@@ -144,8 +162,8 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
 }
 ```
 - `rig` accepts three untagged forms:
-  1. `{ "path": "path/to/my_rig.json" }` *(recommended for custom characters)*
-  2. `{ "preset": "humanoid_174_world" | "humanoid_155_party" | "humanoid_100_world" }`
+  1. `{ "path": "path/to/my_rig.json" }` *(required for real characters — see [`examples/rig.example.json`](examples/rig.example.json))*
+  2. `{ "preset": "example_humanoid" }` *(synthetic 40-bone textbook rig for quick smoke tests)*
   3. Inline full `RigSpec` JSON object.
 - `physics_cs` is **optional** (omit when testing pure CPU `SpringBone` without custom HLSL physics).
 - `frame_step`: Simulates **every** frame (`dt`) for accurate physics integration, but only renders every Nth frame to PNG (`frame_step: 1` renders all frames).
@@ -158,7 +176,7 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
      "type": "gltf_jump_sequence",
      "gltf_path": "./assets/motions/cc0_quaternius/apmi_cc0_core7.gltf",
      "fps": 60.0,
-     "a_pose_deg": 35.42,
+     "a_pose_deg": 35.0,
      "idle_lead_sec": 0.40,
      "jump_loop_sec": 0.22,
      "idle_tail_sec": 0.45,
@@ -177,7 +195,7 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
      "fps": 60.0,
      "duration_sec": 2.0,
      "lock_xz": true,
-     "a_pose_deg": 35.42
+     "a_pose_deg": 35.0
    }
    ```
 3. **`recorded`** (`APMR v1` circular ring buffer recording; supports raw multi-character rings via filters):
@@ -189,7 +207,7 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
      "max_frames": null,
      "override_dt": null,
      "filter_part_id": 1,
-     "filter_bone_count": 174
+     "filter_bone_count": 120
    }
    ```
    *When `filter_part_id` and/or `filter_bone_count` are set, the loader automatically extracts the longest contiguous matching run from a multi-character ring buffer.*

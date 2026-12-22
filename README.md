@@ -171,11 +171,15 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a full temp
 
 ---
 
-## Sequence, Physics & Custom Rig Templates (v1.2)
+## Sequence, Built-In Motions & Custom Rig Templates (v1.2)
 
 - **AI Agent Full Schema Reference**: [`AGENTS.md`](AGENTS.md)
-- **Jump Sequence Scene Template**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json) (uses bundled 380 KB CC0 1.0 [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf))
-- **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (works for any character, chest, hair, skirt, or ribbon chain; built-in presets `humanoid_174_world`, `humanoid_155_party`, `humanoid_100_world` are also available via `"rig": { "preset": "..." }`)
+- **Built-In / Bundled Motions (ready out-of-the-box, no downloads required)**:
+  - **Bundled CC0 1.0 glTF 2.0 Pack** ([`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf), `380 KB`): `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`
+  - **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**: `Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y) → Jump_Land → Idle_Loop`
+  - **Built-In Procedural Presets (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`
+- **Jump Sequence Scene Template**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json)
+- **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (100% character-agnostic JSON defining joints, chest/hair/skirt/ribbon spring chains, and capsule colliders; a synthetic 40-bone smoke-test rig is also available via `"rig": { "preset": "example_humanoid" }`)
 
 ---
 

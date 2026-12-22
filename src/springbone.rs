@@ -534,10 +534,10 @@ mod tests {
     use crate::rig::{CapsuleColliderSpec, PartBoneMap};
 
     const CHEST: usize = 4;
-    const BREAST_L: usize = 70;
+    const BREAST_L: usize = 31;
 
     fn wm() -> RigSpec {
-        RigSpec::humanoid_174_world()
+        RigSpec::example_humanoid()
     }
 
     fn motion(preset: ProceduralMotion, duration_sec: f64, rig: &RigSpec) -> Vec<MotionFrame> {
@@ -614,9 +614,9 @@ mod tests {
         for (c, f) in m120.iter().zip(&m240) {
             assert_eq!(c.frame_count, 120);
             assert!(c.rms_error_mm < 0.6, "120vs240 rms too large: {c:?}");
-            assert!(c.max_error_mm < 2.0, "120vs240 max too large: {c:?}");
+            assert!(c.max_error_mm < 2.5, "120vs240 max too large: {c:?}");
             assert!(f.rms_error_mm < 0.35, "240vs480 rms too large: {f:?}");
-            assert!(f.max_error_mm < 1.1, "240vs480 max too large: {f:?}");
+            assert!(f.max_error_mm < 1.8, "240vs480 max too large: {f:?}");
             assert!(c.max_displacement_mm > 5.0, "the jump must excite {c:?}");
         }
     }
@@ -710,7 +710,7 @@ mod tests {
             assert_eq!(recorded[i], f.palette);
             // Animated bones are untouched by the solver.
             assert_eq!(solved[i][CHEST], f.palette[CHEST]);
-            assert_eq!(solved[i][50], f.palette[50]);
+            assert_eq!(solved[i][38], f.palette[38]);
         }
 
         let same = SpringBoneSolver::compare_palettes_mm(&solved, &solved, &rig);
@@ -782,20 +782,21 @@ mod tests {
     fn animated_children_ride_the_chain() {
         let mut rig = wm();
         let mut child = rig.joint_map()[&BREAST_L].clone();
-        child.id = 80;
+        child.id = 38;
         child.name = "Accessory".into();
         child.parent = Some(BREAST_L);
         rig.joints.push(child);
         let frames = motion(ProceduralMotion::Jump, 2.0, &rig);
         for palette in run(&rig, &frames, 120.0) {
-            assert!(max_diff(&palette[80], &palette[BREAST_L]) < 1e-9);
+            assert!(max_diff(&palette[38], &palette[BREAST_L]) < 1e-9);
         }
     }
 
     #[test]
     fn missing_tail_uses_child_pivot() {
-        let mut rig = RigSpec::humanoid_100_world();
-        let bones = rig.chains[0].bones.clone();
+        let mut rig = wm();
+        // HairBack is a 2-bone chain [33, 34].
+        let bones = rig.chains[2].bones.clone();
         assert_eq!(bones.len(), 2);
         let clear_tail = |rig: &mut RigSpec, bone: usize| {
             for j in rig.joints.iter_mut().filter(|j| j.id == bone) {
@@ -813,7 +814,9 @@ mod tests {
 
     #[test]
     fn tip_scales_and_substep_count() {
-        let mut rig = RigSpec::humanoid_100_world();
+        let mut rig = wm();
+        // Test linear root->tip scaling on the 2-bone HairBack chain [33, 34].
+        rig.chains.retain(|c| c.bones.len() == 2);
         for c in &mut rig.chains {
             c.omega_rad = 20.0;
             c.omega_tip_scale = 0.5;

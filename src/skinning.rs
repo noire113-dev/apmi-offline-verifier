@@ -910,8 +910,8 @@ mod tests {
             pass2_hlsl: Some(p2.to_string_lossy().into_owned()),
             part_id: None,
         }];
-        let mut pipe = GpuSkinningPipeline::new(&mut dx, 174, &[], Some(cfg), &specs).unwrap();
-        let mats = vec![Mat4::identity(); 174];
+        let mut pipe = GpuSkinningPipeline::new(&mut dx, 80, &[], Some(cfg), &specs).unwrap();
+        let mats = vec![Mat4::identity(); 80];
 
         // Static warmup -> zero drift
         for f in 0..10 {

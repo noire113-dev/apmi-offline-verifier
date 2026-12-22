@@ -26,7 +26,7 @@ use std::iter::successors;
 use std::path::Path;
 
 /// Downward rest-pose arm angle (A-pose slope in degrees).
-pub const DEFAULT_A_POSE_DEG: f64 = 35.42;
+pub const DEFAULT_A_POSE_DEG: f64 = 35.0;
 
 const GRAVITY: f64 = 9.81;
 const COMPONENT_FLOAT: u32 = 5126;
@@ -520,59 +520,6 @@ const SIDE_SLOTS: [(&[&str], &str, bool); 8] = [
     (&["Toes", "Toe"], "DEF-toe", false),
 ];
 
-/// `(first, last, leader)`: palette bones without a joint entry that ride `leader`.
-type FollowerRange = (usize, usize, usize);
-
-/// Fingers, hair roots and limb helpers for the 174/155-bone humanoid preset.
-const HUMANOID_174_FOLLOWERS: [FollowerRange; 11] = [
-    (7, 11, 6),
-    (16, 30, 15),
-    (45, 59, 44),
-    (38, 40, 36),
-    (67, 69, 65),
-    (34, 35, 32),
-    (63, 64, 61),
-    (117, 119, 115),
-    (113, 114, 111),
-    (130, 132, 128),
-    (126, 127, 124),
-];
-
-/// Follower helper ranges for the 100-bone humanoid preset.
-const HUMANOID_100_FOLLOWERS: [FollowerRange; 14] = [
-    (6, 14, 5),
-    (97, 97, 5),
-    (17, 31, 16),
-    (42, 56, 41),
-    (34, 35, 32),
-    (59, 60, 57),
-    (39, 39, 36),
-    (64, 64, 61),
-    (69, 72, 3),
-    (77, 78, 75),
-    (89, 90, 87),
-    (81, 84, 79),
-    (93, 96, 91),
-    (97, 97, 5),
-];
-
-/// Leader per follower bone of a built-in preset. Custom JSON rigs have none.
-fn preset_followers(rig: &RigSpec) -> HashMap<usize, usize> {
-    // The party leg block sits 11 ids lower, see `RigSpec::humanoid_155_party`.
-    let (ranges, leg_shift): (&[FollowerRange], usize) = match rig.name.as_str() {
-        "humanoid_174_world" => (&HUMANOID_174_FOLLOWERS, 0),
-        "humanoid_155_party" => (&HUMANOID_174_FOLLOWERS, 11),
-        "humanoid_100_world" => (&HUMANOID_100_FOLLOWERS, 0),
-        _ => (&[], 0),
-    };
-    let id = |b: usize| if b >= 109 { b - leg_shift } else { b };
-    ranges
-        .iter()
-        .flat_map(|&(first, last, leader)| (first..=last).map(move |b| (b, leader)))
-        .map(|(b, leader)| (id(b), id(leader)))
-        .collect()
-}
-
 /// `S * R * S` with `S = diag(-1, 1, 1)`.
 fn mirror_x(q: Quat) -> Quat {
     Quat {
@@ -683,17 +630,10 @@ impl GltfRetargeter {
         let mut parents = rig.parent_table();
         let mut fixed: HashSet<usize> = successors(Some(pelvis), |&b| parents[b]).collect();
         fixed.extend(joints.keys());
-        let joint_parents: HashSet<usize> = rig.joints.iter().filter_map(|j| j.parent).collect();
-        let followers = preset_followers(rig);
         for (b, parent) in parents.iter_mut().enumerate() {
-            if fixed.contains(&b) {
-                continue;
+            if !fixed.contains(&b) {
+                *parent = Some(pelvis);
             }
-            // A bone that carries joints must not follow one of them.
-            let leader = followers
-                .get(&b)
-                .filter(|&&l| l < rig.canonical_bone_count && !joint_parents.contains(&b));
-            *parent = Some(leader.copied().unwrap_or(pelvis));
         }
 
         let springs: HashSet<usize> = rig
@@ -1143,11 +1083,7 @@ mod tests {
     use crate::springbone::SpringBoneSolver;
     use std::path::PathBuf;
 
-    const PRESETS: [&str; 3] = [
-        "humanoid_174_world",
-        "humanoid_155_party",
-        "humanoid_100_world",
-    ];
+    const PRESETS: [&str; 1] = ["example_humanoid"];
 
     fn core7_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1315,7 +1251,7 @@ mod tests {
     #[test]
     fn idle_retarget_arms_hang_naturally_with_zero_elbow_gap() {
         let asset = core7();
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let retargeter = GltfRetargeter::new(&asset, &rig, DEFAULT_A_POSE_DEG, true).unwrap();
         let clip = asset.clip("Idle_Loop").unwrap();
         let joints = rig.joint_map();
@@ -1324,7 +1260,7 @@ mod tests {
             let palette = retargeter.retarget_frame(&asset.sample_pose(clip, t));
             assert_rigid(&palette, "idle");
             assert_joints_attached(&palette, &rig, "idle");
-            for (ua, la, hand, outward) in [(65, 61, 44, -1.0), (36, 32, 15, 1.0)] {
+            for (ua, la, hand, outward) in [(8, 10, 12, -1.0), (14, 16, 18, 1.0)] {
                 let at = |b: usize| palette[b].transform_point(Vec3(joints[&b].rest_pivot));
                 let arm = at(la).sub(at(ua)).normalize_or(Vec3::zero());
                 let down = (-arm.0[1]).asin().to_degrees();
@@ -1339,8 +1275,8 @@ mod tests {
                     .len();
                 assert!(gap < 1e-9, "t={t}: elbow gap {gap}");
             }
-            // Spring bones follow the chest; fingers and hair roots follow their limb.
-            for (bone, leader) in [(70, 4), (71, 4), (16, 15), (59, 44), (7, 6), (119, 115)] {
+            // Spring bones follow their parent; unmapped bones follow the pelvis.
+            for (bone, leader) in [(31, 4), (32, 4), (33, 6), (34, 6), (35, 1)] {
                 assert_eq!(palette[bone], palette[leader], "bone {bone}");
             }
         }
@@ -1381,7 +1317,7 @@ mod tests {
     #[test]
     fn jump_sequence_drives_parabolic_root_and_springbone_bounce() {
         const CHEST: usize = 4;
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let config = GltfJumpSequenceConfig {
             gltf_path: core7_path().to_string_lossy().into_owned(),
             repeats: 1,
@@ -1403,8 +1339,8 @@ mod tests {
             assert!(f.root.cb1_valid);
             assert_rigid(&f.palette, &label);
             assert_joints_attached(&f.palette, &rig, &label);
-            // Crossfades must keep followers and spring bones on their leaders.
-            for (bone, leader) in [(70, CHEST), (71, CHEST), (16, 15), (45, 44)] {
+            // Crossfades must keep spring bones on their parent.
+            for (bone, leader) in [(31, CHEST), (32, CHEST), (33, 6), (34, 6)] {
                 assert_eq!(f.palette[bone], f.palette[leader], "{label}: bone {bone}");
             }
         }
@@ -1436,8 +1372,9 @@ mod tests {
         let joints = rig.joint_map();
         for chain in &rig.chains {
             let bone = chain.bones[0];
+            let parent = joints[&bone].parent.unwrap();
             let tail = Vec3(joints[&bone].rest_tail.unwrap());
-            let relative = |p: &[Mat4]| p[bone].mul(&p[CHEST].rigid_inverse());
+            let relative = |p: &[Mat4]| p[bone].mul(&p[parent].rigid_inverse());
             let rest = relative(&settled).transform_point(tail);
             let limit = chain.angle_limit_deg.to_radians();
             let mut bounce_mm = 0.0f64;
@@ -1475,7 +1412,7 @@ mod tests {
 
     #[test]
     fn jump_sequence_repeats_and_validates() {
-        let rig = RigSpec::humanoid_100_world();
+        let rig = RigSpec::example_humanoid();
         let base = GltfJumpSequenceConfig {
             gltf_path: core7_path().to_string_lossy().into_owned(),
             ..Default::default()
@@ -1488,7 +1425,7 @@ mod tests {
             .count();
         assert_eq!(takeoffs, 2);
         for f in &frames {
-            assert_joints_attached(&f.palette, &rig, "compact jump");
+            assert_joints_attached(&f.palette, &rig, "example jump");
         }
 
         for bad in [
@@ -1504,7 +1441,7 @@ mod tests {
 
     #[test]
     fn twist_bone_preserves_full_swing_and_halves_axial_twist() {
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let asset = GltfAsset::load(&core7_path()).unwrap();
         let ret = GltfRetargeter::new(&asset, &rig, DEFAULT_A_POSE_DEG, true).unwrap();
         let joints = rig.joint_map();
@@ -1520,7 +1457,7 @@ mod tests {
         let _ = ret;
         // Across the entire jump (deep knee/hip flex), every twist bone's posed bone axis must
         // stay collinear with its limb's posed bone axis (0 deg swing lag).
-        for &(limb, twist) in &[(128, 129), (124, 125), (115, 116), (111, 112), (65, 66), (61, 62)] {
+        for &(limb, twist) in &[(19, 20), (21, 22), (25, 26), (27, 28), (8, 9), (10, 11)] {
             let axis = Vec3(joints[&limb].rest_tail.unwrap())
                 .sub(Vec3(joints[&limb].rest_pivot))
                 .normalize_or(Vec3::new(0.0, -1.0, 0.0));

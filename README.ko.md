@@ -171,11 +171,15 @@ Options:
 
 ---
 
-## 시퀀스 · 물리 · 커스텀 리그 템플릿 (v1.2)
+## 시퀀스 · 내장 모션 · 커스텀 리그 템플릿 (v1.2)
 
 - **AI 에이전트용 전체 JSON 스키마 가이드**: [`AGENTS.md`](AGENTS.md)
-- **점프 시퀀스 씬 템플릿**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json) (380 KB CC0 1.0 번들 [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) 사용)
-- **커스텀 캐릭터 `RigSpec` 템플릿**: [`examples/rig.example.json`](examples/rig.example.json) (어떤 캐릭터의 가슴·머리카락·치마·리본 체인이든 JSON으로 정의 가능; 내장 범용 프리셋 `humanoid_174_world` / `humanoid_155_party` / `humanoid_100_world`도 `"rig": { "preset": "..." }`로 지원)
+- **기본 내장·동봉 모션 (별도 다운로드 없이 즉시 사용 가능)**:
+  - **동봉 CC0 1.0 glTF 2.0 7종 팩** ([`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf), `380 KB`): `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`
+  - **내장 복합 점프 시퀀스 (`"type": "gltf_jump_sequence"`)**: `Idle_Loop → Jump_Start → Jump_Loop (+ 포물선 world_y) → Jump_Land → Idle_Loop`
+  - **내장 절차적 모션 5종 (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`
+- **점프 시퀀스 씬 템플릿**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json)
+- **커스텀 캐릭터 `RigSpec` 템플릿**: [`examples/rig.example.json`](examples/rig.example.json) (특정 캐릭터 프리셋 없이 100% 범용 JSON으로 가슴·머리카락·치마·리본 체인과 캡슐 충돌체를 정의; 스모크 테스트용 합성 40본 리그 `"rig": { "preset": "example_humanoid" }` 지원)
 
 ---
 

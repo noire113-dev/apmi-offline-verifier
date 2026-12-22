@@ -1,5 +1,5 @@
 #![allow(dead_code)]
-//! Rig description (joints, spring chains, colliders, part remaps), built-in humanoid presets,
+//! Rig description (joints, spring chains, colliders, part remaps), synthetic example rig,
 //! and rest-pose pivot recovery from bone palettes or skin weights.
 //!
 //! All positions are rest-pose object space in meters: +Y up, +Z forward, character left = -X.
@@ -147,11 +147,9 @@ impl RigSpec {
 
     pub fn from_preset(name: &str) -> Result<Self> {
         let spec = match name.trim().to_ascii_lowercase().replace('-', "_").as_str() {
-            "humanoid_174_world" => Self::humanoid_174_world(),
-            "humanoid_155_party" => Self::humanoid_155_party(),
-            "humanoid_100_world" => Self::humanoid_100_world(),
+            "example_humanoid" => Self::example_humanoid(),
             other => bail!(
-                "Unknown rig preset '{}'. Expected: humanoid_174_world | humanoid_155_party | humanoid_100_world",
+                "Unknown rig preset '{}'. Expected: example_humanoid (or supply a custom JSON via {{ \"path\": \"my_rig.json\" }})",
                 other
             ),
         };
@@ -299,261 +297,162 @@ impl RigSpec {
         self.joints.iter().map(|j| (j.id, j)).collect()
     }
 
-    /// Standard world-model humanoid rig preset (174 bones).
-    pub fn humanoid_174_world() -> Self {
-        humanoid_rig("humanoid_174_world", 174, false, &humanoid_174_body(0))
-    }
-
-    /// Party-model humanoid rig preset (155 bones).
+    /// Synthetic 40-bone textbook humanoid rig (`example_humanoid`) for testing and documentation.
     ///
-    /// Shares rest pivots with the 174-bone world preset, with the leg block shifted by -11.
-    pub fn humanoid_155_party() -> Self {
-        humanoid_rig("humanoid_155_party", 155, true, &humanoid_174_body(11))
-    }
+    /// For real characters, author a custom JSON `RigSpec` (see `examples/rig.example.json`)
+    /// and pass `{ "path": "path/to/my_rig.json" }` in `sequence.rig`.
+    pub fn example_humanoid() -> Self {
+        let joint = |id: usize, name: &str, parent: Option<usize>, pivot: [f64; 3], tail: Option<[f64; 3]>| {
+            JointSpec {
+                id,
+                name: name.to_string(),
+                parent,
+                rest_pivot: pivot,
+                rest_tail: tail,
+            }
+        };
+        let mut joints = vec![
+            joint(1, "Pelvis", None, [0.0, 1.00, 0.0], Some([0.0, 1.12, 0.0])),
+            joint(2, "Spine1", Some(1), [0.0, 1.12, 0.0], Some([0.0, 1.20, 0.0])),
+            joint(3, "Spine2", Some(2), [0.0, 1.20, 0.0], Some([0.0, 1.30, 0.0])),
+            joint(4, "Chest", Some(3), [0.0, 1.30, 0.0], Some([0.0, 1.42, 0.0])),
+            joint(5, "Neck", Some(4), [0.0, 1.42, 0.0], Some([0.0, 1.50, 0.0])),
+            joint(6, "Head", Some(5), [0.0, 1.50, 0.0], Some([0.0, 1.70, 0.0])),
+        ];
 
-    /// Compact world-model humanoid rig preset (100 bones, 2-bone spring chains).
-    pub fn humanoid_100_world() -> Self {
-        humanoid_rig("humanoid_100_world", 100, false, &humanoid_100_body())
-    }
-}
+        let mut colliders = vec![
+            capsule("torso", "torso", 3, [0.0, 1.05, 0.0], [0.0, 1.18, 0.0], 0.080),
+            capsule("chest", "chest", 4, [-0.06, 1.26, -0.04], [0.06, 1.26, -0.04], 0.070),
+            capsule("pelvis", "pelvis", 1, [-0.06, 0.96, 0.0], [0.06, 0.96, 0.0], 0.095),
+        ];
 
-/// Canonical bone id and rest pivot.
-type MeasuredBone = (usize, [f64; 3]);
+        // sx: character left = -X; exact 35.0 deg synthetic A-pose arm slope.
+        for (side, sx, arm_base, leg_base) in [("L", -1.0, 7usize, 19usize), ("R", 1.0, 13usize, 25usize)] {
+            let shoulder = [sx * 0.08, 1.36, 0.0];
+            let upper_arm = [sx * 0.14, 1.33, 0.0];
+            let upper_twist = [sx * 0.24, 1.26, 0.0];
+            let lower_arm = [sx * 0.34, 1.19, 0.0];
+            let lower_twist = [sx * 0.42, 1.135, 0.0];
+            let hand = [sx * 0.50, 1.08, 0.0];
+            let thigh = [sx * 0.085, 0.92, 0.0];
+            let thigh_twist = [sx * 0.078, 0.69, 0.0];
+            let shin = [sx * 0.07, 0.46, 0.0];
+            let shin_twist = [sx * 0.065, 0.28, 0.0];
+            let foot = [sx * 0.06, 0.10, 0.0];
+            let toes = [sx * 0.06, 0.05, 0.10];
 
-struct HumanoidSide {
-    shoulder: MeasuredBone,
-    upper_arm: MeasuredBone,
-    upper_arm_twists: &'static [MeasuredBone],
-    lower_arm: MeasuredBone,
-    lower_arm_twist: MeasuredBone,
-    hand: MeasuredBone,
-    thigh: MeasuredBone,
-    thigh_twist: MeasuredBone,
-    shin: MeasuredBone,
-    shin_twist: MeasuredBone,
-    foot: MeasuredBone,
-    toes: MeasuredBone,
-    breast: &'static [usize],
-}
+            joints.extend([
+                joint(arm_base, &format!("Shoulder_{side}"), Some(4), shoulder, Some(upper_arm)),
+                joint(arm_base + 1, &format!("UpperArm_{side}"), Some(arm_base), upper_arm, Some(lower_arm)),
+                joint(arm_base + 2, &format!("UpperArm_{side}_Twist1"), Some(arm_base + 1), upper_twist, None),
+                joint(arm_base + 3, &format!("LowerArm_{side}"), Some(arm_base + 1), lower_arm, Some(hand)),
+                joint(arm_base + 4, &format!("LowerArm_{side}_Twist1"), Some(arm_base + 3), lower_twist, None),
+                joint(arm_base + 5, &format!("Hand_{side}"), Some(arm_base + 3), hand, None),
+                joint(leg_base, &format!("Thigh_{side}"), Some(1), thigh, Some(shin)),
+                joint(leg_base + 1, &format!("Thigh_{side}_Twist1"), Some(leg_base), thigh_twist, None),
+                joint(leg_base + 2, &format!("Shin_{side}"), Some(leg_base), shin, Some(foot)),
+                joint(leg_base + 3, &format!("Shin_{side}_Twist1"), Some(leg_base + 2), shin_twist, None),
+                joint(leg_base + 4, &format!("Foot_{side}"), Some(leg_base + 2), foot, Some(toes)),
+                joint(leg_base + 5, &format!("Toes_{side}"), Some(leg_base + 4), toes, None),
+            ]);
 
-/// Pivots are skin-weight centroids or joint positions measured from a rest mesh.
-struct HumanoidBody {
-    pelvis: MeasuredBone,
-    spine1: MeasuredBone,
-    spine2: MeasuredBone,
-    chest: MeasuredBone,
-    neck: MeasuredBone,
-    head: MeasuredBone,
-    left: HumanoidSide,
-    right: HumanoidSide,
-}
-
-/// `leg_shift` is subtracted from the world-model ids of every leg bone.
-fn humanoid_174_body(leg_shift: usize) -> HumanoidBody {
-    let leg = |wm_id: usize, pivot: [f64; 3]| (wm_id - leg_shift, pivot);
-    HumanoidBody {
-        pelvis: (1, [-0.001, 1.020, -0.008]),
-        spine1: (2, [0.0, 1.122, 0.013]),
-        spine2: (3, [0.001, 1.193, 0.004]),
-        chest: (4, [0.0, 1.290, 0.029]),
-        neck: (5, [0.0, 1.417, -0.029]),
-        head: (6, [0.0, 1.473, -0.029]),
-        left: HumanoidSide {
-            shoulder: (41, [-0.084, 1.354, -0.019]),
-            upper_arm: (65, [-0.137, 1.327, -0.022]),
-            upper_arm_twists: &[(66, [-0.2373, 1.2447, -0.0260])],
-            lower_arm: (61, [-0.328, 1.191, -0.024]),
-            lower_arm_twist: (62, [-0.4307, 1.1263, -0.0178]),
-            hand: (44, [-0.486, 1.074, -0.023]),
-            thigh: leg(128, [-0.084, 0.911, -0.023]),
-            thigh_twist: leg(129, [-0.0708, 0.6640, -0.0049]),
-            shin: leg(124, [-0.070, 0.455, -0.020]),
-            shin_twist: leg(125, [-0.0648, 0.2356, -0.0228]),
-            foot: leg(122, [-0.063, 0.103, -0.009]),
-            toes: leg(123, [-0.076, 0.068, 0.100]),
-            breast: &[70],
-        },
-        right: HumanoidSide {
-            shoulder: (12, [0.084, 1.354, -0.019]),
-            upper_arm: (36, [0.132, 1.329, -0.022]),
-            upper_arm_twists: &[(37, [0.2348, 1.2506, -0.0257])],
-            lower_arm: (32, [0.326, 1.191, -0.024]),
-            lower_arm_twist: (33, [0.4299, 1.1242, -0.0159]),
-            hand: (15, [0.488, 1.077, -0.023]),
-            thigh: leg(115, [0.085, 0.911, -0.022]),
-            thigh_twist: leg(116, [0.0708, 0.6652, -0.0043]),
-            shin: leg(111, [0.070, 0.455, -0.020]),
-            shin_twist: leg(112, [0.0648, 0.2356, -0.0228]),
-            foot: leg(109, [0.063, 0.103, -0.009]),
-            toes: leg(110, [0.076, 0.068, 0.100]),
-            breast: &[71],
-        },
-    }
-}
-
-fn humanoid_100_body() -> HumanoidBody {
-    HumanoidBody {
-        pelvis: (0, [0.0, 1.0073, -0.0152]),
-        spine1: (1, [-0.0002, 1.1101, 0.0069]),
-        spine2: (2, [0.0, 1.1671, -0.0008]),
-        chest: (3, [0.0, 1.3333, 0.0044]),
-        neck: (4, [0.0, 1.4138, -0.0064]),
-        head: (5, [0.0, 1.5240, -0.0590]),
-        left: HumanoidSide {
-            shoulder: (40, [-0.0666, 1.3497, -0.0254]),
-            upper_arm: (61, [-0.1491, 1.3198, -0.0249]),
-            upper_arm_twists: &[
-                (62, [-0.2267, 1.2624, -0.0236]),
-                (63, [-0.1120, 1.3629, -0.0208]),
-            ],
-            lower_arm: (57, [-0.3409, 1.1834, -0.0214]),
-            lower_arm_twist: (58, [-0.4288, 1.1262, -0.0172]),
-            hand: (41, [-0.4931, 1.0921, -0.0165]),
-            thigh: (91, [-0.0780, 0.8337, 0.0071]),
-            thigh_twist: (92, [-0.0734, 0.6806, 0.0031]),
-            shin: (87, [-0.0684, 0.4910, -0.0220]),
-            shin_twist: (88, [-0.0642, 0.1880, -0.0393]),
-            foot: (85, [-0.0608, 0.0743, -0.0359]),
-            toes: (86, [-0.0597, 0.0128, 0.0672]),
-            breast: &[65, 66],
-        },
-        right: HumanoidSide {
-            shoulder: (15, [0.0665, 1.3497, -0.0254]),
-            upper_arm: (36, [0.1491, 1.3198, -0.0249]),
-            upper_arm_twists: &[
-                (37, [0.2267, 1.2624, -0.0236]),
-                (38, [0.1120, 1.3629, -0.0208]),
-            ],
-            lower_arm: (32, [0.3409, 1.1834, -0.0214]),
-            lower_arm_twist: (33, [0.4288, 1.1262, -0.0172]),
-            hand: (16, [0.4931, 1.0921, -0.0165]),
-            thigh: (79, [0.0772, 0.8428, 0.0146]),
-            thigh_twist: (80, [0.0737, 0.6883, 0.0038]),
-            shin: (75, [0.0684, 0.4910, -0.0220]),
-            shin_twist: (76, [0.0642, 0.1880, -0.0393]),
-            foot: (73, [0.0608, 0.0743, -0.0359]),
-            toes: (74, [0.0597, 0.0128, 0.0672]),
-            breast: &[67, 68],
-        },
-    }
-}
-
-/// Shared humanoid rig builder: 22-slot humanoid tree, twist helpers (children of their limb, named
-/// `<Limb>_Twist*`), spring chains and body capsules.
-fn humanoid_rig(name: &str, bone_count: usize, is_party: bool, b: &HumanoidBody) -> RigSpec {
-    let joint = |bone: MeasuredBone, name: &str, parent: Option<usize>, tail: Option<[f64; 3]>| {
-        JointSpec {
-            id: bone.0,
-            name: name.to_string(),
-            parent,
-            rest_pivot: bone.1,
-            rest_tail: tail,
-        }
-    };
-    let (pelvis, spine2, chest) = (b.pelvis.0, b.spine2.0, b.chest.0);
-    let mut joints = vec![
-        joint(b.pelvis, "Pelvis", None, Some(b.spine1.1)),
-        joint(b.spine1, "Spine1", Some(pelvis), Some(b.spine2.1)),
-        joint(b.spine2, "Spine2", Some(b.spine1.0), Some(b.chest.1)),
-        joint(b.chest, "Chest", Some(spine2), Some(b.neck.1)),
-        joint(b.neck, "Neck", Some(chest), Some(b.head.1)),
-        joint(b.head, "Head", Some(b.neck.0), Some([0.0, 1.68, 0.0])),
-    ];
-
-    let mut chains = Vec::new();
-    let mut colliders = vec![
-        capsule("torso", "torso", spine2, [0.0, 1.05, 0.0], [0.0, 1.17, 0.0], 0.085),
-        capsule("chest", "chest", chest, [-0.06, 1.25, -0.035], [0.06, 1.25, -0.035], 0.070),
-        capsule("pelvis", "pelvis", pelvis, [-0.06, 0.95, 0.0], [0.06, 0.95, 0.0], 0.10),
-    ];
-    // sx: character left = -X.
-    for (side, sx, s) in [("L", -1.0, &b.left), ("R", 1.0, &b.right)] {
-        for (bone, slot, parent, tail) in [
-            (s.shoulder, "Shoulder", chest, Some(s.upper_arm.1)),
-            (s.upper_arm, "UpperArm", s.shoulder.0, Some(s.lower_arm.1)),
-            (s.lower_arm, "LowerArm", s.upper_arm.0, Some(s.hand.1)),
-            (s.hand, "Hand", s.lower_arm.0, None),
-            (s.thigh, "Thigh", pelvis, Some(s.shin.1)),
-            (s.shin, "Shin", s.thigh.0, Some(s.foot.1)),
-            (s.foot, "Foot", s.shin.0, Some(s.toes.1)),
-            (s.toes, "Toes", s.foot.0, None),
-        ] {
-            joints.push(joint(bone, &format!("{slot}_{side}"), Some(parent), tail));
-        }
-        for (i, &twist) in s.upper_arm_twists.iter().enumerate() {
-            let twist_name = format!("UpperArm_{side}_Twist{}", i + 1);
-            joints.push(joint(twist, &twist_name, Some(s.upper_arm.0), None));
-        }
-        for (twist, slot, limb) in [
-            (s.lower_arm_twist, "LowerArm", s.lower_arm.0),
-            (s.thigh_twist, "Thigh", s.thigh.0),
-            (s.shin_twist, "Shin", s.shin.0),
-        ] {
-            joints.push(joint(twist, &format!("{slot}_{side}_Twist1"), Some(limb), None));
+            colliders.push(capsule(
+                &format!("thigh_{side}"),
+                "thigh",
+                leg_base,
+                [sx * 0.085, 0.90, 0.0],
+                [sx * 0.085, 0.50, 0.0],
+                0.070,
+            ));
+            colliders.push(capsule(
+                &format!("upper_arm_{side}"),
+                "arm",
+                arm_base + 1,
+                upper_arm,
+                lower_arm,
+                0.040,
+            ));
+            colliders.push(capsule(
+                &format!("lower_arm_{side}"),
+                "arm",
+                arm_base + 3,
+                lower_arm,
+                hand,
+                0.035,
+            ));
         }
 
-        // Multi-bone chains split the pivot -> tail segment evenly.
-        // Pivot recovered from multi-pose APMR frames; tip from skin-weight centroids.
-        let breast = s.breast;
-        let root = Vec3::new(sx * 0.0326, 1.2584, 0.0201);
-        let tip = Vec3::new(sx * 0.0746, 1.2723, 0.1051);
-        let mut parent = chest;
-        for (i, &id) in breast.iter().enumerate() {
-            let at = |k: usize| root.lerp(tip, k as f64 / breast.len() as f64).0;
-            let joint_name = if breast.len() == 1 {
-                format!("Breast_{side}")
-            } else {
-                format!("Breast_{side}_{}", i + 1)
-            };
-            joints.push(joint((id, at(i)), &joint_name, Some(parent), Some(at(i + 1))));
-            parent = id;
-        }
-        chains.push(SpringChainSpec {
-            name: format!("Breast_{side}"),
-            bones: breast.to_vec(),
-            // Calibrated against real in-game landing ringdown (T_d=0.300s, zeta=0.374).
-            omega_rad: 22.5,
-            zeta: 0.37,
-            gravity: default_gravity(),
-            gravity_power: 0.12,
-            angle_limit_deg: 28.0,
-            radius: default_radius(),
-            root_inertia: default_root_inertia(),
-            native_mode: NativeBoneMode::Solver,
-            collider_groups: ["torso", "chest", "arm"].map(String::from).to_vec(),
-            omega_tip_scale: 1.0,
-            zeta_tip_scale: 1.0,
-            angle_limit_tip_scale: 1.0,
-        });
+        // Single-bone chest spring chains (31, 32) and a 2-bone back-hair spring chain (33 -> 34).
+        joints.extend([
+            joint(31, "ChestSpring_L", Some(4), [-0.035, 1.26, 0.02], Some([-0.075, 1.27, 0.11])),
+            joint(32, "ChestSpring_R", Some(4), [0.035, 1.26, 0.02], Some([0.075, 1.27, 0.11])),
+            joint(33, "HairBack_1", Some(6), [0.0, 1.48, -0.11], Some([0.0, 1.32, -0.15])),
+            joint(34, "HairBack_2", Some(33), [0.0, 1.32, -0.15], Some([0.0, 1.15, -0.17])),
+        ]);
 
-        colliders.push(capsule(
-            &format!("thigh_{side}"),
-            "thigh",
-            s.thigh.0,
-            [sx * 0.085, 0.90, 0.0],
-            [sx * 0.085, 0.52, 0.0],
-            0.075,
-        ));
-        for (part, bone, end, radius) in [
-            ("upper_arm", s.upper_arm, s.lower_arm.1, 0.04),
-            ("lower_arm", s.lower_arm, s.hand.1, 0.035),
-        ] {
-            let (id, start) = bone;
-            colliders.push(capsule(&format!("{part}_{side}"), "arm", id, start, end, radius));
-        }
-    }
+        let chains = vec![
+            SpringChainSpec {
+                name: "ChestSpring_L".into(),
+                bones: vec![31],
+                omega_rad: 22.0,
+                zeta: 0.35,
+                gravity: default_gravity(),
+                gravity_power: 0.12,
+                angle_limit_deg: 28.0,
+                radius: default_radius(),
+                root_inertia: default_root_inertia(),
+                native_mode: NativeBoneMode::Solver,
+                collider_groups: ["torso", "chest", "arm"].map(String::from).to_vec(),
+                omega_tip_scale: 1.0,
+                zeta_tip_scale: 1.0,
+                angle_limit_tip_scale: 1.0,
+            },
+            SpringChainSpec {
+                name: "ChestSpring_R".into(),
+                bones: vec![32],
+                omega_rad: 22.0,
+                zeta: 0.35,
+                gravity: default_gravity(),
+                gravity_power: 0.12,
+                angle_limit_deg: 28.0,
+                radius: default_radius(),
+                root_inertia: default_root_inertia(),
+                native_mode: NativeBoneMode::Solver,
+                collider_groups: ["torso", "chest", "arm"].map(String::from).to_vec(),
+                omega_tip_scale: 1.0,
+                zeta_tip_scale: 1.0,
+                angle_limit_tip_scale: 1.0,
+            },
+            SpringChainSpec {
+                name: "HairBack".into(),
+                bones: vec![33, 34],
+                omega_rad: 14.0,
+                zeta: 0.28,
+                gravity: default_gravity(),
+                gravity_power: 0.30,
+                angle_limit_deg: 55.0,
+                radius: default_radius(),
+                root_inertia: 0.90,
+                native_mode: NativeBoneMode::Solver,
+                collider_groups: ["torso", "chest"].map(String::from).to_vec(),
+                omega_tip_scale: 0.75,
+                zeta_tip_scale: 0.90,
+                angle_limit_tip_scale: 1.20,
+            },
+        ];
 
-    RigSpec {
-        name: name.to_string(),
-        canonical_bone_count: bone_count,
-        is_party,
-        head_bone: Some(b.head.0),
-        chest_bone: Some(chest),
-        pelvis_bone: Some(pelvis),
-        joints,
-        chains,
-        colliders,
-        parts: Vec::new(),
+        RigSpec {
+            name: "example_humanoid".to_string(),
+            canonical_bone_count: 40,
+            is_party: false,
+            head_bone: Some(6),
+            chest_bone: Some(4),
+            pelvis_bone: Some(1),
+            joints,
+            chains,
+            colliders,
+            parts: Vec::new(),
+        }
     }
 }
 
@@ -750,11 +649,7 @@ pub fn estimate_pivots_from_weights(
 mod tests {
     use super::*;
 
-    const PRESETS: [&str; 3] = [
-        "humanoid_174_world",
-        "humanoid_155_party",
-        "humanoid_100_world",
-    ];
+    const PRESETS: [&str; 1] = ["example_humanoid"];
 
     fn assert_vec(a: Vec3, b: Vec3, eps: f64) {
         assert!(a.sub(b).len() < eps, "{a:?} != {b:?}");
@@ -805,54 +700,32 @@ mod tests {
                 assert_eq!(a.collider_groups, b.collider_groups);
             }
         }
-        assert!(RigSpec::from_preset("Humanoid-100-World").is_ok());
+        assert!(RigSpec::from_preset("Example-Humanoid").is_ok());
         assert!(RigSpec::from_preset("nope").is_err());
     }
 
     #[test]
     fn preset_bone_ids() {
-        let wm = RigSpec::humanoid_174_world();
-        assert_eq!(wm.canonical_bone_count, 174);
+        let rig = RigSpec::example_humanoid();
+        assert_eq!(rig.canonical_bone_count, 40);
         assert_eq!(
-            (wm.pelvis_bone, wm.chest_bone, wm.head_bone),
+            (rig.pelvis_bone, rig.chest_bone, rig.head_bone),
             (Some(1), Some(4), Some(6))
         );
-        let joints = wm.joint_map();
-        assert_eq!(joints[&70].name, "Breast_L");
-        assert_eq!(joints[&70].parent, Some(4));
-        assert_eq!(joints[&70].rest_pivot, [-0.0326, 1.2584, 0.0201]);
-        assert_eq!(joints[&70].rest_tail, Some([-0.0746, 1.2723, 0.1051]));
-        assert_eq!(joints[&71].rest_pivot, [0.0326, 1.2584, 0.0201]);
-        assert_eq!(joints[&115].name, "Thigh_R");
-        assert_eq!(joints[&128].name, "Thigh_L");
-        assert_eq!(wm.parent_table()[6], Some(5));
-        assert_eq!(wm.parent_table()[0], None);
-        let c = &wm.chains[0];
-        assert_eq!(
-            (c.omega_rad, c.zeta, c.gravity_power, c.angle_limit_deg),
-            (22.5, 0.37, 0.12, 28.0)
-        );
-
-        let party = RigSpec::humanoid_155_party();
-        assert!(party.is_party && party.canonical_bone_count == 155);
-        assert_eq!(party.joint_map()[&104].name, "Thigh_R");
-        assert_eq!(party.joint_map()[&117].name, "Thigh_L");
-
-        let compact = RigSpec::humanoid_100_world();
-        assert_eq!(compact.canonical_bone_count, 100);
-        assert_eq!(compact.chains[0].bones, [65, 66]);
-        assert_eq!(compact.chains[1].bones, [67, 68]);
-        let joints = compact.joint_map();
-        assert_eq!(joints[&65].parent, Some(3));
-        assert_eq!(joints[&66].parent, Some(65));
-        assert_eq!(joints[&65].rest_tail, Some(joints[&66].rest_pivot));
-        assert_eq!(joints[&79].name, "Thigh_R");
-        assert_eq!(joints[&91].name, "Thigh_L");
+        let joints = rig.joint_map();
+        assert_eq!(joints[&31].name, "ChestSpring_L");
+        assert_eq!(joints[&31].parent, Some(4));
+        assert_eq!(joints[&33].name, "HairBack_1");
+        assert_eq!(joints[&34].parent, Some(33));
+        assert_eq!(joints[&33].rest_tail, Some(joints[&34].rest_pivot));
+        assert_eq!(rig.parent_table()[6], Some(5));
+        assert_eq!(rig.parent_table()[0], None);
+        assert_eq!(rig.chains.len(), 3);
+        assert_eq!(rig.chains[2].bones, [33, 34]);
     }
 
     #[test]
     fn preset_humanoid_tree_and_arm_colliders() {
-        assert_eq!(RigSpec::humanoid_100_world().head_bone, Some(5));
         for name in PRESETS {
             let rig = RigSpec::from_preset(name).unwrap();
             let find = |joint: &str| {
@@ -881,7 +754,7 @@ mod tests {
                 let arm = Vec3(lower.rest_pivot).sub(Vec3(upper.rest_pivot));
                 assert_eq!(arm.0[0] < 0.0, side == "L");
                 let down = (-arm.0[1]).atan2(arm.0[0].abs()).to_degrees();
-                assert!((down - 35.42).abs() < 1.0, "{name}: arm {side} at {down} deg");
+                assert!((down - 35.0).abs() < 1.0, "{name}: arm {side} at {down} deg");
 
                 for (collider, bone) in [("upper_arm", upper.id), ("lower_arm", lower.id)] {
                     let c = rig
@@ -971,15 +844,15 @@ mod tests {
         dup.joints[1].id = 0;
         assert!(dup.validate().is_err());
 
-        let mut bad_chain = RigSpec::humanoid_100_world();
-        bad_chain.chains[0].bones.push(100);
+        let mut bad_chain = RigSpec::example_humanoid();
+        bad_chain.chains[0].bones.push(40);
         assert!(bad_chain.validate().is_err());
 
-        let mut bad_group = RigSpec::humanoid_100_world();
+        let mut bad_group = RigSpec::example_humanoid();
         bad_group.chains[0].collider_groups.push("typo".into());
         assert!(bad_group.validate().is_err());
 
-        let mut bad_part = RigSpec::humanoid_100_world();
+        let mut bad_part = RigSpec::example_humanoid();
         bad_part.parts.push(PartRemapSpec {
             part_id: 1,
             name: "p".into(),

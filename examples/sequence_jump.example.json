@@ -49,7 +49,7 @@
       "type": "gltf_jump_sequence",
       "gltf_path": "./assets/motions/cc0_quaternius/apmi_cc0_core7.gltf",
       "fps": 60.0,
-      "a_pose_deg": 35.42,
+      "a_pose_deg": 35.0,
       "idle_lead_sec": 0.40,
       "jump_loop_sec": 0.25,
       "idle_tail_sec": 0.45,

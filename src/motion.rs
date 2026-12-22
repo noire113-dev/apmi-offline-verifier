@@ -1394,11 +1394,7 @@ mod tests {
 
     #[test]
     fn procedural_palettes_are_orthonormal() {
-        for name in [
-            "humanoid_174_world",
-            "humanoid_155_party",
-            "humanoid_100_world",
-        ] {
+        for name in ["example_humanoid"] {
             let rig = RigSpec::from_preset(name).unwrap();
             for preset in [
                 ProceduralMotion::Idle,
@@ -1426,7 +1422,7 @@ mod tests {
 
     #[test]
     fn procedural_root_paths() {
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let peak = |frames: &[MotionFrame]| {
             frames
                 .iter()
@@ -1464,7 +1460,7 @@ mod tests {
 
     #[test]
     fn key_pose_slerp_stays_rigid_and_connected() {
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let json = r#"{ "type": "key_pose", "fps": 2, "frames": [
             { "time_sec": 0, "root_pos": [0, 0, 0], "facing_yaw_deg": 0 },
             { "time_sec": 1, "root_pos": [2, 0, 4], "facing_yaw_deg": 90, "bone_rotations_deg": [
@@ -1484,8 +1480,8 @@ mod tests {
         assert!((angle(&mid.palette[1]) - PI / 3.0).abs() < 1e-9);
         let chest_rel = mid.palette[4].mul(&mid.palette[3].rigid_inverse());
         assert!((angle(&chest_rel) - PI / 4.0).abs() < 1e-9);
-        // The chest stays attached to the spine, the breast to the chest.
-        for (bone, parent) in [(4, 3), (70, 4)] {
+        // The chest stays attached to the spine, the spring bone to the chest.
+        for (bone, parent) in [(4, 3), (31, 4)] {
             let pivot = Vec3(rig.joint_map()[&bone].rest_pivot);
             assert_vec(
                 mid.palette[bone].transform_point(pivot),
@@ -1494,12 +1490,12 @@ mod tests {
             );
         }
         // Bones without a joint entry ride the pelvis.
-        assert_mat(&mid.palette[50], &mid.palette[1], 1e-9);
+        assert_mat(&mid.palette[38], &mid.palette[1], 1e-9);
     }
 
     #[test]
     fn key_pose_rejects_bad_keys() {
-        let rig = RigSpec::humanoid_174_world();
+        let rig = RigSpec::example_humanoid();
         let key = |time_sec: f64, bone: usize| KeyPoseFrame {
             time_sec,
             root_pos: [0.0; 3],
@@ -1517,8 +1513,8 @@ mod tests {
         assert!(key_pose_frames(&[key(0.0, 1)], 0.0, &rig).is_err());
         assert!(key_pose_frames(&[key(1.0, 1), key(1.0, 1)], 60.0, &rig).is_err());
         // Out of range, and no joint entry to take the pivot from.
-        assert!(key_pose_frames(&[key(0.0, 174)], 60.0, &rig).is_err());
-        assert!(key_pose_frames(&[key(0.0, 50)], 60.0, &rig).is_err());
+        assert!(key_pose_frames(&[key(0.0, 40)], 60.0, &rig).is_err());
+        assert!(key_pose_frames(&[key(0.0, 38)], 60.0, &rig).is_err());
     }
 
     #[test]
@@ -1558,7 +1554,7 @@ mod tests {
             panic!("wrong variant: {spec:?}");
         };
         assert_eq!((fps, duration_sec, lock_xz), (60.0, None, true));
-        assert_eq!(a_pose_deg, 35.42);
+        assert_eq!(a_pose_deg, 35.0);
 
         // Integers must be accepted for the flattened float fields too.
         let json = r#"{ "type": "gltf_jump_sequence", "repeats": 3, "fps": 30 }"#;
@@ -1576,9 +1572,9 @@ mod tests {
 
     #[test]
     fn recorded_loop_and_static_dump() {
-        let mut rig = RigSpec::humanoid_100_world();
-        rig.canonical_bone_count = 100;
-        let mut src = clip(0..3, 100);
+        let mut rig = RigSpec::example_humanoid();
+        rig.canonical_bone_count = 40;
+        let mut src = clip(0..3, 40);
         for (i, f) in src.frames.iter_mut().enumerate() {
             f.root.world_pos = Vec3::new(0.0, 0.0, i as f64 * 0.5);
             f.root.facing_yaw = 0.0;
