@@ -6,8 +6,10 @@
 # Proprietary game shaders & NGX runtime logs (never commit)
 /shaders/
 /shaders/*.bin
+!assets/motions/cc0_quaternius/apmi_cc0_core7.bin
 /ngx_logs/
 *.bin
+!assets/motions/cc0_quaternius/apmi_cc0_core7.bin
 nvngx_dlss.dll
 _nvngx.dll
 
