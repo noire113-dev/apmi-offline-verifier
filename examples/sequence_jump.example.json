@@ -44,16 +44,18 @@
     }
   ],
   "sequence": {
-    "rig": { "path": "C:/path/to/my_character_rig.json" },
+    "rig": { "path": "./examples/rig.example.json" },
     "motion": {
       "type": "gltf_jump_sequence",
       "gltf_path": "./assets/motions/cc0_quaternius/apmi_cc0_core7.gltf",
       "fps": 60.0,
-      "repeats": 1,
-      "idle_before_sec": 0.4,
-      "jump_air_sec": 0.45,
+      "a_pose_deg": 35.42,
+      "idle_lead_sec": 0.40,
+      "jump_loop_sec": 0.25,
+      "idle_tail_sec": 0.45,
+      "blend_sec": 0.10,
       "peak_height_m": 0.28,
-      "idle_after_sec": 0.5,
+      "repeats": 1,
       "lock_xz": true
     },
     "substep_hz": 240.0,

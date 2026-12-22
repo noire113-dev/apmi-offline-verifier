@@ -35,6 +35,8 @@
 ## 🤖 Recommended for Use with AI Agents
 
 > **This tool has NO GUI by design — it is built to be driven by AI Agents.**
+>
+> **Zero-Context AI Agents: Read [`AGENTS.md`](AGENTS.md) first** for the complete `sequence`, `motion` (all 6 variants), `RigSpec`, `draws[]` GPU skinning, and `physics_cs` HLSL register schemas without inspecting the Rust source.
 
 `apmi-offline-verifier` shines when paired with an AI coding/modding agent (e.g., Antigravity, Claude Code, Codex, or custom pipelines) that generates declarative JSON scene specs, invokes the CLI in batch mode, inspects the rendered PNGs, and iterates automatically:
 
@@ -166,6 +168,14 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a full temp
   "output_png": "output/preview.png"
 }
 ```
+
+---
+
+## Sequence, Physics & Custom Rig Templates (v1.2)
+
+- **AI Agent Full Schema Reference**: [`AGENTS.md`](AGENTS.md)
+- **Jump Sequence Scene Template**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json) (uses bundled 380 KB CC0 1.0 [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf))
+- **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (works for any character, chest, hair, skirt, or ribbon chain; built-in presets `humanoid_174_world`, `humanoid_155_party`, `humanoid_100_world` are also available via `"rig": { "preset": "..." }`)
 
 ---
 

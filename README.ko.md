@@ -35,6 +35,8 @@
 ## 🤖 AI Agent 사용 권장
 
 > **이 도구는 설계상 GUI가 없으며, AI 에이전트가 JSON으로 구동하도록 만들어진 도구입니다.**
+>
+> **사전 컨텍스트 없는 AI 에이전트는 [`AGENTS.md`](AGENTS.md)를 먼저 읽으세요.** 소스를 열어보지 않아도 `sequence`, `motion` 6종, `RigSpec` 작성법, `draws[]` GPU 스키닝, 커스텀 `physics_cs` HLSL 레지스터 계약을 바로 복사해 쓸 수 있습니다.
 
 `apmi-offline-verifier`는 Antigravity, Claude Code, Codex 같은 AI 코딩·모딩 에이전트와 함께 사용할 때 가장 강력한 워크플로를 제공합니다.
 
@@ -166,6 +168,14 @@ Options:
   "output_png": "output/preview.png"
 }
 ```
+
+---
+
+## 시퀀스 · 물리 · 커스텀 리그 템플릿 (v1.2)
+
+- **AI 에이전트용 전체 JSON 스키마 가이드**: [`AGENTS.md`](AGENTS.md)
+- **점프 시퀀스 씬 템플릿**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json) (380 KB CC0 1.0 번들 [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) 사용)
+- **커스텀 캐릭터 `RigSpec` 템플릿**: [`examples/rig.example.json`](examples/rig.example.json) (어떤 캐릭터의 가슴·머리카락·치마·리본 체인이든 JSON으로 정의 가능; 내장 범용 프리셋 `humanoid_174_world` / `humanoid_155_party` / `humanoid_100_world`도 `"rig": { "preset": "..." }`로 지원)
 
 ---
 
