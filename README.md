@@ -1,6 +1,6 @@
-# apmi-offline-verifier v1.2
+# apmi-offline-verifier v1.3
 
-**Headless Hardware DirectX 11 Offline Shader Replay, SpringBone Physics, glTF 2.0 Motion Retargeting & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
+**Headless Hardware DirectX 11 Offline Shader Replay, 25 Semantic Pose Presets, SpringBone Physics, glTF 2.0 Motion Retargeting & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
 
 **English** | [한국어 (Korean)](README.ko.md)
 
@@ -8,7 +8,7 @@
 
 ## Overview
 
-`apmi-offline-verifier` is a single-binary, zero-GUI Rust tool that replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` character draw calls directly on your DirectX 11 GPU — **without launching the game**. Point it at a JSON scene spec containing your `FrameAnalysis` dump, modded vertex/index buffers, texture overrides, or 3DMigoto CB-patch compute shaders, and it renders an in-game-accurate PNG preview in ~1–2 seconds.
+`apmi-offline-verifier` is a single-binary, zero-GUI Rust tool that replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` character draw calls directly on your DirectX 11 GPU — **without launching the game**. Point it at a JSON scene spec containing your `FrameAnalysis` dump, modded vertex/index buffers, texture overrides, or 3DMigoto CB-patch compute shaders, and it renders an in-game-accurate PNG preview in ~1–2 seconds — in rest pose, any of **25 built-in rig-agnostic semantic pose presets**, or full multi-frame physics/animation sequences.
 
 ## Key Features
 
@@ -26,8 +26,9 @@
   - GPU execution of 3DMigoto CB-patching Compute Shaders (`cb2_patch_cs`, `IniParams` on `cs-t120`) and direct `cb2_float4_overrides`.
 - **Complete DDS & WIC Texture Loader (`src/dds.rs`, `src/dx11.rs`)**: Supports `DX10` and legacy DX9 DDS (`BC1`–`BC7`, `*_TYPELESS`, depth formats, `TextureCube`, `TextureCubeArray`, `Texture2DArray`, full mip chains) plus `PNG`/`JPG` via WIC with automatic LUT-strip (`<= 32px`) mipmap protection.
 - **Custom Orbit Camera, 6 Real Scene Presets & `follow_camera`**: Orbit around any local-space target (`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), switch instantly between extracted in-game lighting + LUT environments (`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), lock key/rim lighting to the orbit camera (`"follow_camera": true`), or fine-tune sun direction, tint, `char_grade`, `ramp_day`, `shadow_lift`, `ambient_fill`, sheen, and Face SDF head basis.
+- **25 Rig-Agnostic Semantic Pose Presets (`src/pose.rs`, `assets/poses/floor_poses_25.json`)**: Data-driven anatomical pose solver compiled directly into the binary — drives **any** character `RigSpec` across 25 kneeling, all-fours, seated, prone, supine, and side-lying floor poses via CLI (`--pose`, `--pose-camera`, `--list-poses`), static `"pose"` JSON blocks, or animated `"pose_preset"` sequence transitions (`transition_from` / `transition_sec`). Includes straight-down A-pose arm compensation, clavicle auto-sharing, gimbal-free leg flexing, 50% axial swing-twist (`*_Twist*`), 50% half-angle joint corrective helpers (`*_Corrective*` / `*_Half*`), automatic `Y = 0` floor grounding, and per-pose recommended `camera_hint` views.
 - **Data-Driven Hierarchical SpringBone Physics Solver (`src/springbone.rs`, `src/rig.rs`, `src/xmath.rs`)**: Pure-Rust zero-dependency world-space Stormer-Verlet spring-bone solver with automatic substepping (`omega * s <= 0.3`), torso/chest/arm/thigh capsule colliders, cone angle limits, twist-free `shortest_arc` orientation rebuild, teleport guard (`> 0.50 m/frame`), `rigid`/`solver`/`recorded` switching, multi-pose/weight pivot recovery, and multi-part `PartRemapSpec` scattering — completely data-driven via JSON `RigSpec` for any character, hair, skirt, or ribbon chain.
-- **Zero-Dep glTF 2.0 Humanoid Retargeter & CC0 1.0 Core Motion Bundle (`src/gltf_motion.rs`, `assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}`)**: Loads glTF 2.0 animations directly with full root-to-hips FK evaluation, Mirror-X conjugation, A-pose ↔ T-pose arm bind-offset compensation, swing-twist axial twist distribution (preventing knee/elbow candy-wrapping), and built-in `gltf_jump_sequence` (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`). Ships with a lightweight 380 KB 7-clip CC0-1.0 bundle (`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`).
+- **Zero-Dep glTF 2.0 Humanoid Retargeter & CC0 1.0 Core Motion Bundle (`src/gltf_motion.rs`, `assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}`)**: Loads glTF 2.0 animations directly with full root-to-hips FK evaluation, Mirror-X conjugation, A-pose ↔ T-pose arm bind-offset compensation, swing-twist axial twist distribution (preventing knee/elbow candy-wrapping), procedural `dynamic_jump` (1.8 s seamless full-body in-place jump), and built-in `gltf_jump_sequence` (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`). Ships with a lightweight 380 KB 7-clip CC0-1.0 bundle (`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`).
 - **DX11 GPU Skinning + Persistent Custom Physics CS Sequence Runner (`src/skinning.rs`, `src/sequence.rs`, `src/motion.rs`)**: Combines CPU SpringBone bone palettes with optional user-supplied GPU Pass-1 persistent physics CS (`u6` `PhysState`, dispatched strictly 1×/frame) and Pass-2 GPU skinning CS (`u7` bound directly as VB0 with zero CPU readback, plus built-in 4-bone/8-bone fallback), dynamic `vs-cb1` root translation/yaw patching, `APMR v1` recorded ring playback (including multi-character `filter_part_id`/`filter_bone_count`), CSV displacement telemetry, and `--compare-apmr` calibration metrics.
 
 ---
@@ -36,13 +37,14 @@
 
 > **This tool has NO GUI by design — it is built to be driven by AI Agents.**
 >
-> **Zero-Context AI Agents: Read [`AGENTS.md`](AGENTS.md) first** for the complete `sequence`, `motion` (all 6 variants), `RigSpec`, `draws[]` GPU skinning, and `physics_cs` HLSL register schemas without inspecting the Rust source.
+> **Zero-Context AI Agents: Read [`AGENTS.md`](AGENTS.md) first** for the complete `pose`, `sequence`, `motion` (all 7 variants), `RigSpec`, `draws[]` GPU skinning, and `physics_cs` HLSL register schemas without inspecting the Rust source.
 
 `apmi-offline-verifier` shines when paired with an AI coding/modding agent (e.g., Antigravity, Claude Code, Codex, or custom pipelines) that generates declarative JSON scene specs, invokes the CLI in batch mode, inspects the rendered PNGs, and iterates automatically:
 
 - **Zero-Launch Mod Verification**: Test mesh edits (`.buf`/`.ib`), texture edits (`.dds`/`.png`), and HLSL `IniParams` toggle combinations without booting the game client.
+- **Extreme-Bend & Floor-Pose Deformation QA**: Stress-test knee/hip/elbow skinning weights, skirt/hair SpringBone settling, and clothing poke-through across all 25 built-in floor/kneeling/seated/lying poses in seconds (`--pose pose_01` .. `pose_25`).
 - **Automated Multi-Angle & ≥3× Close-Up Visual QA**: Have your agent generate a batch of scene JSONs (front full-body, 3/4, back, close-ups on seams/joints/materials, lighting sweeps) in a single command (`apmi-offline-verifier shot1.json shot2.json ...` reuses the DX11 device, shader/texture caches, and DLSS context across scenes).
-- **Deterministic Reproducibility**: Exact camera coordinates, lighting registers, draw lists, and toggle states live in plain JSON for reproducible before/after visual comparisons.
+- **Deterministic Reproducibility**: Exact camera coordinates, pose presets, lighting registers, draw lists, and toggle states live in plain JSON for reproducible before/after visual comparisons.
 
 ### Recommended In-Game Fidelity Defaults (for AI Agents & Scripts)
 
@@ -51,7 +53,7 @@
 | `tonemap` | `"ingame"` *(default)* | Runs the actual GPU `LutBuilder` + 6-Mip `Bloom` + Custom Luminance-Ratio ACES `UberPost` + sRGB pipeline. Avoid raw `"srgb"` for visual checks. |
 | `exposure` / `bloom` | `1.0` / `"auto"` *(defaults)* | `"bloom"` accepts `"auto"` (`1.0x`), `"off"`, or a float multiplier (`0.0..=4.0`); background `clear_color` is masked out of bloom prefilter. |
 | `aa` | `"ssaa4x"` *(QA)* / `"dlaa"` *(preview)* | `"ssaa4x"` gives zero-blur pixel-accurate inspection of thin lines and fine textures; `"dlaa"` with `Preset K` tests DLSS 4 Transformer rendering. |
-| `shadow_mode` / `shadow_cmp` | `"lit"` *(or `"auto"`)* / `"le"` | `"lit"` binds a 100% unshadowed map; `"auto"` preserves `"dump"` 3D cascade shadows when pose & light direction match the dump and switches to `"lit"` when geometry or lights change. |
+| `shadow_mode` / `shadow_cmp` | `"lit"` *(or `"auto"`)* / `"le"` | `"lit"` binds a 100% unshadowed map; `"auto"` preserves `"dump"` 3D cascade shadows when pose & light direction match the dump and switches to `"lit"` automatically when geometry, lights, `pose`, `sequence`, or `skin_weights` are active. |
 | `lighting.preset` | `"dump"` / `"day"` / `"night"` / `"menu"` / `"dorm"` / `"indoor"` / `"party"` | Synchronizes character `cb0` lighting, Day/Night toon ramp row, and post-processing `LutBuilder` / `Bloom` parameters to real extracted scene captures. |
 | `lighting.follow_camera` | `false` *(default)* / `true` | Set `true` during 360° orbit inspection so key & rim lights track `camera.yaw_deg` instead of backlighting back views. |
 | `lighting.ambient_fill` | `0.548` *(real in-game value)* | Matches native shadow fill brightness on Body/Sheer shaders (`0.45`–`0.58` range). |
@@ -60,9 +62,64 @@
 
 ---
 
+## Built-In Semantic Pose Presets (v1.3 — 25 Poses)
+
+`apmi-offline-verifier` embeds [`assets/poses/floor_poses_25.json`](assets/poses/floor_poses_25.json) directly inside the executable — **zero character models or game meshes are bundled**. Every preset is defined purely in anatomical joint angles and auto-grounds the character to `Y = 0` on any humanoid `RigSpec` (including SpringBone hair/chest/skirt settling via `warmup_frames`).
+
+### Quick Pose Usage
+
+```powershell
+# Print all 25 built-in pose IDs, categories, and aliases
+.\apmi-offline-verifier.exe --list-poses
+
+# Render a static single-pose scene (see examples/pose.example.json)
+.\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\pose.example.json
+
+# Apply any preset (by id, number, or alias) to an existing skinned scene + snap to recommended camera
+.\apmi-offline-verifier.exe --aa ssaa4x --pose pose_05 --pose-rig .\examples\rig.example.json --pose-camera scene.json
+.\apmi-offline-verifier.exe --aa ssaa4x --pose prone_chin_prop --pose-rig .\my_char_rig.json --pose-camera scene.json
+
+# Override built-in catalog with your own custom JSON pose file
+.\apmi-offline-verifier.exe --list-poses --pose-file .\my_custom_poses.json
+```
+
+You can also animate smoothly between `"rest"` (or another preset) and a target pose inside `"sequence.motion"` using `"type": "pose_preset"` with `"transition_from"` and `"transition_sec"` (see [`AGENTS.md`](AGENTS.md)).
+
+### All 25 Built-In Pose Presets
+
+| ID | Category | Aliases | Description |
+| --- | --- | --- | --- |
+| `pose_01` | `kneeling` | `1`, `01`, `kneel_arch_back`, `kneel_look_up` | Kneel Arch Back Looking Up |
+| `pose_02` | `all_fours` | `2`, `02`, `all_fours_rear_arch`, `kneel_hips_back` | All Fours Rear Hips High |
+| `pose_03` | `kneeling` | `3`, `03`, `kneel_hands_front`, `w_sit_upright` | Kneeling Hands Placed Front |
+| `pose_04` | `all_fours` | `4`, `04`, `all_fours_front_lean`, `crawl_forward` | All Fours Leaning Forward |
+| `pose_05` | `prone` | `5`, `05`, `prone_chin_prop`, `stomach_chin_hands` | Prone Chin Propped On Hands |
+| `pose_06` | `side_lying` | `6`, `06`, `side_lying_elbow`, `lounge_right_elbow` | Side Lying Propped On Elbow |
+| `pose_07` | `seated` | `7`, `07`, `seated_one_knee_up`, `sit_lean_back_hand` | Seated Leaning Back One Knee Up |
+| `pose_08` | `all_fours` | `8`, `08`, `all_fours_side_arch`, `cat_cow_arch` | All Fours Deep Back Arch |
+| `pose_09` | `kneeling` | `9`, `09`, `kneel_front_hands_center`, `w_sit_front` | Front Kneel Hands Between Knees |
+| `pose_10` | `seated` | `10`, `seated_elbow_on_knee`, `sit_casual_cross` | Seated Elbow Resting On Raised Knee |
+| `pose_11` | `all_fours` | `11`, `all_fours_low_chest`, `crawl_hips_high` | All Fours Low Chest Hips High |
+| `pose_12` | `seated` | `12`, `mermaid_hand_behind_head`, `side_sit_arm_up` | Mermaid Sit One Hand Behind Head |
+| `pose_13` | `prone` | `13`, `prone_crossed_ankles`, `stomach_chin_crossed_legs` | Prone Chin Prop Crossed Ankles |
+| `pose_14` | `seated` | `14`, `mermaid_sit_neat`, `side_sit_lap_hand` | Mermaid Side Sit Neat |
+| `pose_15` | `kneeling` | `15`, `child_stretch`, `arms_extended_bow`, `puppy_stretch` | Kneeling Arms Stretched Forward |
+| `pose_16` | `kneeling` | `16`, `kneel_crouch_forward`, `half_kneel_hands_down` | Half Kneel Leaning Forward |
+| `pose_17` | `seated` | `17`, `seated_rear_look_back`, `straddle_look_over_shoulder` | Seated Rear Looking Over Shoulder |
+| `pose_18` | `supine` | `18`, `supine_hands_behind_head`, `recline_knees_bent` | Reclining Hands Behind Head Knees Up |
+| `pose_19` | `all_fours` | `19`, `all_fours_elbows_rear`, `puppy_elbows_hips_high` | All Fours On Elbows Hips High |
+| `pose_20` | `seated` | `20`, `seated_hug_knees`, `knees_to_chest` | Seated Hugging Knees |
+| `pose_21` | `side_lying` | `21`, `side_lying_head_on_hand`, `lazy_side_recline` | Side Lying Head Propped On Hand |
+| `pose_22` | `all_fours` | `22`, `kneel_lunge_rear`, `all_fours_one_leg_back` | Kneeling Lunge One Leg Extended Back |
+| `pose_23` | `kneeling` | `23`, `wide_straddle_kneel`, `frog_sit_hands_center` | Wide Straddle Kneel Hands Center |
+| `pose_24` | `supine` | `24`, `supine_legs_up`, `back_lying_legs_raised` | Supine Lying Legs Raised In Air |
+| `pose_25` | `seated` | `25`, `seated_lounge_hip_roll`, `side_lounge_hand_support` | Seated Lounge Hand Supporting Back |
+
+---
+
 ## Obtaining Local Shaders & DLSS Binaries (Copyright Notice)
 
-> **Important:** Proprietary game shader binaries (`shaders/*.bin`) and NVIDIA's `nvngx_dlss.dll` are **NOT** included in this repository for copyright reasons. You must supply them from your own local installation.
+> **Important:** Proprietary game shader binaries (`shaders/*.bin`), character models/meshes/textures, `FrameAnalysis` dumps, and NVIDIA's `nvngx_dlss.dll` are **NOT** included in this repository for copyright reasons. You must supply them from your own local installation.
 
 1. **Extract `shaders/*.bin` locally**:
    - Capture a `FrameAnalysis` dump locally with APMI / 3DMigoto (with shader binary dumping enabled, e.g. `dump_cb dump_vb dump_ib dump_tex dds dump_sh` or from 3DMigoto's `ShaderCache` / dumped `*-vs.bin` and `*-ps.bin` files).
@@ -109,6 +166,11 @@ Options:
   --native-mode <rigid|solver|recorded>  (override RigSpec chain mode)
   --phys-strength <FLOAT>           (override custom Pass-1/2 physics CS strength)
   --compare-apmr <path>             (evaluate solver mm RMS/max vs APMR v1 recording)
+  --pose <id|alias>                 (apply a semantic pose preset, e.g. pose_01..pose_25)
+  --pose-file <path>                (external pose catalog JSON overriding built-in presets)
+  --pose-rig <preset|path>          (rig preset or JSON path when using --pose)
+  --pose-camera                     (snap camera to the pose preset's recommended view)
+  --list-poses                      (list available pose presets and exit)
   -h, --help                        Show help
 ```
 
@@ -118,6 +180,10 @@ Example:
 # Static single-frame preview
 .\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\scene.example.json
 
+# Static single-pose preview with 25 built-in presets (see examples/pose.example.json)
+.\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\pose.example.json
+.\apmi-offline-verifier.exe --aa ssaa4x --pose pose_18 --pose-camera examples\pose.example.json
+
 # Multi-frame SpringBone + glTF Jump Sequence (see examples/sequence_jump.example.json)
 .\apmi-offline-verifier.exe --aa ssaa2x --shader-dir .\shaders examples\sequence_jump.example.json
 ```
@@ -126,7 +192,7 @@ Example:
 
 ## Minimal JSON Scene Spec
 
-See [`examples/scene.example.json`](examples/scene.example.json) for a full template using placeholder paths:
+See [`examples/scene.example.json`](examples/scene.example.json) for a static template and [`examples/pose.example.json`](examples/pose.example.json) for a single-pose template using placeholder paths:
 
 ```json
 {
@@ -171,22 +237,24 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a full temp
 
 ---
 
-## Sequence, Built-In Motions & Custom Rig Templates (v1.2)
+## Poses, Sequences, Built-In Motions & Custom Rig Templates (v1.3)
 
 - **AI Agent Full Schema Reference**: [`AGENTS.md`](AGENTS.md)
-- **Built-In / Bundled Motions (ready out-of-the-box, no downloads required)**:
+- **Built-In / Bundled Poses & Motions (ready out-of-the-box, no downloads required)**:
+  - **25 Built-In Semantic Pose Presets** ([`assets/poses/floor_poses_25.json`](assets/poses/floor_poses_25.json)): `pose_01`..`pose_25` (kneeling, all-fours, seated, prone, supine, side-lying) — usable via `--pose`, static `"pose"` JSON blocks, or `"type": "pose_preset"` sequence transitions.
   - **Bundled CC0 1.0 glTF 2.0 Pack** ([`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf), `380 KB`): `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`
   - **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**: `Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y) → Jump_Land → Idle_Loop`
-  - **Built-In Procedural Presets (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`
+  - **Built-In Procedural Presets (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`, `dynamic_jump`
+- **Single-Pose Scene Template**: [`examples/pose.example.json`](examples/pose.example.json)
 - **Jump Sequence Scene Template**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json)
-- **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (100% character-agnostic JSON defining joints, chest/hair/skirt/ribbon spring chains, and capsule colliders; a synthetic 40-bone smoke-test rig is also available via `"rig": { "preset": "example_humanoid" }`)
+- **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (100% character-agnostic JSON defining joints, `*_Twist*` / `*_Corrective*` helpers, chest/hair/skirt/ribbon spring chains, and capsule colliders; a synthetic 40-bone smoke-test rig is also available via `"rig": { "preset": "example_humanoid" }`)
 
 ---
 
 ## Credits
 
-- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : Architecture, Rust DX11 / NGX DLSS / GPU skinning sequence implementation, DXBC bytecode reflection & visual QA
-- <strong>Claude Opus 5.6 (Claude Code CLI)</strong> : Pure-Rust `xmath`/`rig`/`motion`/`springbone`/`gltf_motion` core physics solver, glTF 2.0 retargeter & code audit
+- <strong>Gemini 4 Neon (XHigh) / Antigravity (Google DeepMind)</strong> : Architecture, Rust DX11 / NGX DLSS / GPU skinning sequence & pose pipeline integration, half-angle joint correctives, DXBC bytecode reflection & visual QA
+- <strong>Claude Opus 5.6 (Claude Code CLI)</strong> : Pure-Rust `xmath`/`rig`/`motion`/`springbone`/`gltf_motion` core physics solver, glTF 2.0 retargeter, `pose` semantic engine & 25-pose catalog authoring, and code audit
 - <strong>noire113-dev</strong> : Project direction, real-game capture & testing, visual QA feedback & release curation
 
 ## License

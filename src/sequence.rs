@@ -11,6 +11,7 @@
 use crate::dlss::{DlssPreset, NgxDlssContext};
 use crate::dx11::Dx11Renderer;
 use crate::motion::{build_motion_frames, MotionFrame, MotionSpec, RecordedClip, RootPose};
+use crate::pose::{PoseCatalog, PoseSolver};
 use crate::rig::{NativeBoneMode, RigSpec};
 use crate::skinning::{CustomPhysConfig, GpuSkinningPipeline, SkinnedTargetSpec};
 use crate::springbone::SpringBoneSolver;
@@ -62,6 +63,28 @@ impl RigSource {
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoseSceneSpec {
+    pub rig: RigSource,
+    pub preset: String,
+    #[serde(default)]
+    pub poses_path: Option<String>,
+    #[serde(default)]
+    pub facing_yaw_deg: f64,
+    #[serde(default)]
+    pub use_pose_camera: bool,
+    #[serde(default = "default_substep_hz")]
+    pub substep_hz: f64,
+    #[serde(default = "default_warmup")]
+    pub warmup_frames: usize,
+    #[serde(default)]
+    pub native_mode: Option<NativeBoneMode>,
+    #[serde(default)]
+    pub physics_cs: Option<CustomPhysConfig>,
+    #[serde(default = "default_true")]
+    pub apply_root_to_cb1: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +220,242 @@ fn head_basis_world(head: &Mat4, o2w: &Mat4, right_sign: f64) -> ([f32; 3], [f32
         axis(Vec3::new(0.0, 0.0, 1.0)),
         axis(Vec3::new(right_sign, 0.0, 0.0)),
     )
+}
+
+/// Render a single static pose preset directly to `output_png`, using the same GPU skinning,
+/// SpringBone warm-up, dynamic `vs-cb1`, and Face SDF head-basis pipeline as [`render_sequence`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_single_pose(
+    dx: &mut Dx11Renderer,
+    dlss_ctx: &mut Option<NgxDlssContext>,
+    scene: &SceneSpec,
+    pose_spec: &PoseSceneSpec,
+    output_png: &Path,
+    cli: &CliOverrides,
+    out_w: u32,
+    out_h: u32,
+    render_w: u32,
+    render_h: u32,
+    aa_mode: AaMode,
+    tonemap_mode: TonemapMode,
+    lighting_preset: Option<LightingPreset>,
+    shadow_mode: ShadowMode,
+    shadow_cmp: ShadowCmp,
+    bloom_scale: f32,
+    dlss_preset: DlssPreset,
+    dlss_auto_exposure: bool,
+    dlss_jitter_sign: f32,
+    temporal_frames: u32,
+    rt0_tex: &ID3D11Texture2D,
+    rtv0: &ID3D11RenderTargetView,
+    ds_tex: &ID3D11Texture2D,
+    dsv: &ID3D11DepthStencilView,
+    dss: &ID3D11DepthStencilState,
+    clamp_samp: &ID3D11SamplerState,
+    scene_uses_stencil: bool,
+    prepared: &mut [PreparedDraw],
+    max_ps_srvs: usize,
+    max_vs_srvs: usize,
+) -> Result<()> {
+    let mut rig = pose_spec.rig.load().context("load pose.rig")?;
+    if let Some(ov) = cli.native_mode.or(pose_spec.native_mode) {
+        for c in &mut rig.chains {
+            c.native_mode = ov;
+        }
+    }
+
+    let catalog = PoseCatalog::load_or_builtin(
+        cli.pose_file
+            .as_deref()
+            .or_else(|| pose_spec.poses_path.as_deref().map(Path::new)),
+    )?;
+    let pose_def = catalog.find(&pose_spec.preset)?;
+    let pose_solver = PoseSolver::new(&rig);
+    let base_palette = pose_solver.solve_palette(pose_def);
+    let root = RootPose {
+        world_pos: Vec3::zero(),
+        facing_yaw: pose_spec.facing_yaw_deg.to_radians(),
+        cb1_valid: true,
+    };
+    let identity_root = RootPose::identity();
+
+    let mut target_specs: Vec<SkinnedTargetSpec> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut draw_target_map: Vec<Option<usize>> = Vec::with_capacity(scene.draws.len());
+
+    for (di, draw) in scene.draws.iter().enumerate() {
+        if let Some(ref weights_path) = draw.skin_weights {
+            let rest_vb0 = draw
+                .skin_rest_vb0
+                .clone()
+                .or_else(|| draw.vb0_path.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Draw {di} ({}): skin_weights requires skin_rest_vb0 or vb0_path",
+                        draw.draw_id
+                    )
+                })?;
+            let key = draw.skin_group.clone().unwrap_or_else(|| {
+                format!(
+                    "{}|{}|{:?}|{:?}|{:?}",
+                    rest_vb0, weights_path, draw.skin_phys_mask, draw.skin_cs_hlsl, draw.skin_part_id
+                )
+            });
+            let idx = if let Some(&existing) = key_to_idx.get(&key) {
+                existing
+            } else {
+                let idx = target_specs.len();
+                target_specs.push(SkinnedTargetSpec {
+                    key: key.clone(),
+                    rest_vb0_path: rest_vb0,
+                    weights_path: weights_path.clone(),
+                    weights_stride: draw.skin_weights_stride,
+                    phys_mask_path: draw.skin_phys_mask.clone(),
+                    pass2_hlsl: draw.skin_cs_hlsl.clone(),
+                    part_id: draw.skin_part_id,
+                });
+                key_to_idx.insert(key, idx);
+                idx
+            };
+            draw_target_map.push(Some(idx));
+        } else {
+            draw_target_map.push(None);
+        }
+    }
+
+    let part_bone_counts: Vec<(u32, usize)> = rig
+        .parts
+        .iter()
+        .map(|p| (p.part_id, p.bone_count))
+        .collect();
+    let mut gpu_pipe = GpuSkinningPipeline::new(
+        dx,
+        rig.canonical_bone_count,
+        &part_bone_counts,
+        pose_spec.physics_cs.clone(),
+        &target_specs,
+    )?;
+
+    for (draw, maybe_tid) in prepared.iter_mut().zip(draw_target_map.iter()) {
+        if let Some(tid) = *maybe_tid {
+            draw.vb0 = gpu_pipe.output_vb0(tid).clone();
+            draw.vb0_stride = 40;
+            draw.base_vertex = 0;
+        }
+    }
+
+    if pose_spec.apply_root_to_cb1 {
+        for d in prepared.iter_mut() {
+            if let Some(ref base) = d.vs_cb1_base {
+                let dyn_cb = dx.create_dynamic_cb(base.len())?;
+                dx.update_dynamic_cb(&dyn_cb, base)?;
+                d.vs_cbs_static[1] = Some(dyn_cb.clone());
+                d.vs_cb1_dyn = Some(dyn_cb);
+            }
+        }
+    }
+
+    let mut spring = SpringBoneSolver::new(rig.clone())?;
+    spring.reset(&base_palette, &root);
+
+    let mut part_palettes: HashMap<u32, Vec<Mat4>> = HashMap::new();
+    let scatter_parts = |canonical: &[Mat4], out: &mut HashMap<u32, Vec<Mat4>>| -> Result<()> {
+        out.clear();
+        for p in &rig.parts {
+            out.insert(p.part_id, SpringBoneSolver::scatter_to_part(canonical, p)?);
+        }
+        Ok(())
+    };
+
+    let dt = 1.0 / 60.0;
+    let steps = pose_spec.warmup_frames.max(1);
+    let mut solved = base_palette.clone();
+    for step in 0..steps {
+        solved = if pose_spec.warmup_frames == 0 {
+            base_palette.clone()
+        } else {
+            spring.step(&base_palette, &root, dt, pose_spec.substep_hz)?
+        };
+        scatter_parts(&solved, &mut part_palettes)?;
+        gpu_pipe.step_gpu_frame(
+            dx,
+            &solved,
+            &part_palettes,
+            dt as f32,
+            step == 0,
+            &root,
+            rig.is_party,
+            cli.phys_strength,
+        )?;
+    }
+
+    for d in prepared.iter_mut() {
+        let bound_cb1 = d.vs_cb1_base.as_ref().map(|base| {
+            if pose_spec.apply_root_to_cb1 && pose_spec.facing_yaw_deg.abs() > 1e-9 {
+                patch_vs_cb1_root(base, &identity_root, &root)
+            } else {
+                base.clone()
+            }
+        });
+        if let (Some(cb1), Some(dyn_cb)) = (&bound_cb1, &d.vs_cb1_dyn) {
+            dx.update_dynamic_cb(dyn_cb, cb1)?;
+        }
+        if d.uses_head_basis {
+            if let (Some(hb), Some(ps_cb0)) = (rig.head_bone, &mut d.ps_cb0_base) {
+                let o2w = bound_cb1
+                    .as_deref()
+                    .and_then(load_o2w)
+                    .unwrap_or_else(|| root.to_mat4());
+                let base_o2w = d.vs_cb1_base.as_deref().and_then(load_o2w);
+                let sign = head_right_sign(d.ps_cb0_raw.as_deref(), base_o2w.as_ref());
+                let (fwd, right) = head_basis_world(&solved[hb], &o2w, sign);
+                apply_head_basis_to_cb0(ps_cb0, fwd, right);
+            }
+        }
+    }
+
+    if let Some(parent) = output_png.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    render_prepared_frame_to_png(
+        dx,
+        dlss_ctx,
+        scene,
+        output_png,
+        out_w,
+        out_h,
+        render_w,
+        render_h,
+        aa_mode,
+        tonemap_mode,
+        lighting_preset,
+        shadow_mode,
+        shadow_cmp,
+        bloom_scale,
+        dlss_preset,
+        dlss_auto_exposure,
+        dlss_jitter_sign,
+        temporal_frames,
+        rt0_tex,
+        rtv0,
+        ds_tex,
+        dsv,
+        dss,
+        clamp_samp,
+        scene_uses_stencil,
+        prepared,
+        max_ps_srvs,
+        max_vs_srvs,
+    )?;
+    println!(
+        "POSE DONE: preset={} ({}) out={}",
+        pose_def.id,
+        pose_def.name,
+        output_png.display()
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,49 +1,59 @@
-# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.2)
+# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.3)
 
-> **Purpose**: Everything an AI coding/modding agent with **zero prior context** needs to run static DX11 visual QA, build custom `RigSpec` files for **any** character/hair/skirt/ribbon, drive CC0 glTF 2.0 animations, run hierarchical CPU `SpringBone` + GPU custom physics CS sequences, and inspect results — **without reading the Rust source code**.
+> **Purpose**: Everything an AI coding/modding agent with **zero prior context** needs to run static DX11 visual QA, apply any of the **25 built-in semantic pose presets**, build custom `RigSpec` files for **any** character/hair/skirt/ribbon, drive CC0 glTF 2.0 animations, run hierarchical CPU `SpringBone` + GPU custom physics CS sequences, and inspect results — **without reading the Rust source code**.
 
 ---
 
 ## 1. Quick Mental Model
-`apmi-offline-verifier` is a single-binary, headless Windows DirectX 11 Rust CLI tool:
-- **Static Mode** (no `"sequence"` block in JSON): Replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` draw calls (`*-vs.bin` / `*-ps.bin`) with custom buffers/textures/camera/lighting/AA/DLSS 4 + exact GPU `LutBuilder → 6-Mip Bloom → Custom ACES UberPost → sRGB` into a PNG.
+`apmi-offline-verifier` is a single-binary, headless Windows DirectX 11 Rust CLI tool with three execution modes:
+- **Static Mode** (neither `"pose"` nor `"sequence"` block in JSON): Replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` draw calls (`*-vs.bin` / `*-ps.bin`) with custom buffers/textures/camera/lighting/AA/DLSS 4 + exact GPU `LutBuilder → 6-Mip Bloom → Custom ACES UberPost → sRGB` into a PNG.
+- **Single-Pose Mode** (`"pose"` block in JSON or `--pose <id|alias>` on CLI): Evaluates any semantic pose from the built-in 25-pose catalog (or a custom `--pose-file` JSON) on any humanoid `RigSpec`, auto-grounds the character to `Y = 0`, warms up CPU `SpringBone` + optional GPU `physics_cs` for `warmup_frames`, optionally snaps the camera to the pose's `camera_hint` (`use_pose_camera: true` / `--pose-camera`), skins the mesh on the GPU, and renders one PNG (`output_png`).
 - **Sequence Mode** (`"sequence"` block present): Per frame, runs:
-  1. `MotionSpec` (`gltf_jump_sequence`, `gltf_clip`, `recorded` APMR v1, `procedural`, `key_pose`, or `static_dump`) → base bone palette (`cs-t2`, 64 B/bone row-major `Mat4`) + world `RootPose`.
+  1. `MotionSpec` (`gltf_jump_sequence`, `gltf_clip`, `recorded` APMR v1, `procedural`, `key_pose`, `static_dump`, or `pose_preset`) → base bone palette (`cs-t2`, 64 B/bone row-major `Mat4`) + world `RootPose`.
   2. CPU `SpringBoneSolver` (world-space Stormer-Verlet, automatic substepping `omega * s <= 0.3`, capsule push-out, cone limits, twist-free `shortest_arc`, teleport guard `> 0.50 m/frame`).
   3. Multi-part scatter (`PartRemapSpec`, optional) for separate hair/accessory palettes.
   4. Hardware DX11 GPU Pass 1 (optional custom persistent physics CS on `u6`, dispatched **strictly 1×/frame**) + Pass 2 (custom or built-in 4-bone/8-bone GPU skinning CS writing posed 40 B/vtx VB0 directly into `u7` bound as `D3D11_BIND_VERTEX_BUFFER`, **zero CPU readback**).
   5. Per-frame `vs-cb1` root translation/yaw patching + optional `camera_follow_root_y` + dynamic Face SDF `head_forward`/`head_right`.
   6. Freeze posed VB0 → AA render (`none`/`ssaa2x`/`ssaa4x`/`taa`/`dlaa`/`dlss-*`) + GPU `run_ingame_post` → PNG + CSV telemetry.
 
-**100% Character-Agnostic**: Zero game-character bone IDs or presets are hardcoded in this repository. Any character works by supplying a custom JSON `RigSpec` (`examples/rig.example.json` shows the exact format).
+**100% Character-Agnostic**: Zero game-character models, textures, bone IDs, or character presets are hardcoded in this repository. Any character works by supplying a custom JSON `RigSpec` (`examples/rig.example.json` shows the exact format).
 
 ---
 
-## 1.5 Built-In & Bundled Motions (Ready Out-of-the-Box — No External Downloads Needed!)
-You do **NOT** need to search for or download external animations to test physics or skinning. Three motion sets ship directly inside this repo/binary:
+## 1.5 Built-In Pose Presets & Bundled Motions (Ready Out-of-the-Box — No External Downloads Needed!)
+You do **NOT** need to search for or download external poses or animations to test skinning, extreme joint bends, or physics. Four sets ship directly inside this repo/binary:
 
-1. **Bundled CC0 1.0 glTF 2.0 7-Clip Motion Pack** — [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) + `.bin` (`380 KB`, Quaternius Universal Animation Library, CC0 1.0 Public Domain):
-   - **`Idle_Loop`** — standing idle breathing/sway (loops automatically)
-   - **`Walk_Loop`** — full humanoid walk cycle (loops automatically)
-   - **`Sprint_Loop`** — fast running cycle (loops automatically)
-   - **`Jump_Start`** — takeoff crouch & launch
-   - **`Jump_Loop`** — mid-air loop
-   - **`Jump_Land`** — landing impact crouch & recovery
-   - **`Dance_Loop`** — rhythmic upper/lower-body dance (great for lateral & torsional spring QA)
-2. **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**:
+1. **25 Built-In Rig-Agnostic Semantic Pose Presets** — [`assets/poses/floor_poses_25.json`](assets/poses/floor_poses_25.json) (compiled into the binary; list anytime via `--list-poses`):
+   - **Kneeling (6)**: `pose_01` (`kneel_arch_back`, `kneel_look_up`), `pose_03` (`kneel_hands_front`, `w_sit_upright`), `pose_09` (`kneel_front_hands_center`, `w_sit_front`), `pose_15` (`child_stretch`, `arms_extended_bow`, `puppy_stretch`), `pose_16` (`kneel_crouch_forward`, `half_kneel_hands_down`), `pose_23` (`wide_straddle_kneel`, `frog_sit_hands_center`)
+   - **All-Fours (6)**: `pose_02` (`all_fours_rear_arch`, `kneel_hips_back`), `pose_04` (`all_fours_front_lean`, `crawl_forward`), `pose_08` (`all_fours_side_arch`, `cat_cow_arch`), `pose_11` (`all_fours_low_chest`, `crawl_hips_high`), `pose_19` (`all_fours_elbows_rear`, `puppy_elbows_hips_high`), `pose_22` (`kneel_lunge_rear`, `all_fours_one_leg_back`)
+   - **Seated (7)**: `pose_07` (`seated_one_knee_up`, `sit_lean_back_hand`), `pose_10` (`seated_elbow_on_knee`, `sit_casual_cross`), `pose_12` (`mermaid_hand_behind_head`, `side_sit_arm_up`), `pose_14` (`mermaid_sit_neat`, `side_sit_lap_hand`), `pose_17` (`seated_rear_look_back`, `straddle_look_over_shoulder`), `pose_20` (`seated_hug_knees`, `knees_to_chest`), `pose_25` (`seated_lounge_hip_roll`, `side_lounge_hand_support`)
+   - **Prone (2)**: `pose_05` (`prone_chin_prop`, `stomach_chin_hands`), `pose_13` (`prone_crossed_ankles`, `stomach_chin_crossed_legs`)
+   - **Supine (2)**: `pose_18` (`supine_hands_behind_head`, `recline_knees_bent`), `pose_24` (`supine_legs_up`, `back_lying_legs_raised`)
+   - **Side-Lying (2)**: `pose_06` (`side_lying_elbow`, `lounge_right_elbow`), `pose_21` (`side_lying_head_on_hand`, `lazy_side_recline`)
+   - Every pose also accepts its bare numeric alias (`"1"`..`"25"`, `"01"`..`"09"`).
+2. **Bundled CC0 1.0 glTF 2.0 7-Clip Motion Pack** — [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) + `.bin` (`380 KB`, Quaternius Universal Animation Library, CC0 1.0 Public Domain):
+   - **`Idle_Loop`**, **`Walk_Loop`**, **`Sprint_Loop`**, **`Jump_Start`**, **`Jump_Loop`**, **`Jump_Land`**, **`Dance_Loop`**
+3. **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**:
    - Uses `assets/motions/cc0_quaternius/apmi_cc0_core7.gltf` by default and automatically crossfades **`Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y arc) → Jump_Land → Idle_Loop`**, feeding vertical jump acceleration to both CPU `SpringBone` and GPU `physics_cs`.
-3. **Built-In Procedural Motions (`"type": "procedural"`, zero files required)**:
-   - **`idle`**, **`jump`**, **`walk`**, **`turn360`**, **`jump_walk_turn`** (pure analytic root & torso/pelvis motion for fast headless physics tests).
+4. **Built-In Procedural Motions (`"type": "procedural"`, zero files required)**:
+   - **`idle`**, **`jump`**, **`walk`**, **`turn360`**, **`jump_walk_turn`**, **`dynamic_jump`** (1.8 s full-body seamless in-place jump using full leg/arm/torso kinematics).
 
 ---
 
 ## 2. Build, Test & CLI Reference
 ```powershell
-# Run all 74 unit tests (offline-safe)
+# Run all unit tests (offline-safe)
 cargo test
 
 # Build optimized release binary -> target\release\apmi-offline-verifier.exe
 cargo build --release
+
+# List all 25 built-in pose presets (or a custom catalog with --pose-file)
+.\apmi-offline-verifier.exe --list-poses
+
+# Single-pose static preview (see examples/pose.example.json)
+.\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders examples\pose.example.json
+.\apmi-offline-verifier.exe --aa ssaa4x --pose pose_05 --pose-rig .\examples\rig.example.json --pose-camera scene.json
 
 # Batch static preview (reuses DX11 device, shader/texture caches, and DLSS handle)
 .\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders shot1.json shot2.json
@@ -66,8 +76,13 @@ cargo build --release
 | `--dlss-dir` | `<dir>` | Folder containing user's local `nvngx_dlss.dll` |
 | `--dlss-preset` | `K \| J \| L \| M \| default` | `K` (DLSS 4 Transformer) |
 | `--native-mode` | `rigid \| solver \| recorded` | Overrides `native_mode` on all `RigSpec.chains` |
-| `--phys-strength` | `FLOAT` (`0.0`+) | Overrides `sequence.physics_cs.phys_strength` |
+| `--phys-strength` | `FLOAT` (`0.0`+) | Overrides `physics_cs.phys_strength` |
 | `--compare-apmr` | `<path>` | Computes per-chain `rms`/`max`/`peak_disp` (mm) vs an `APMR v1` recording |
+| `--pose` | `<id \| alias>` | Applies a semantic pose preset (`pose_01`..`pose_25`, `1`..`25`, or alias) to static or sequence scenes |
+| `--pose-file` | `<path>` | Overrides the built-in 25-pose catalog with an external JSON catalog |
+| `--pose-rig` | `<preset \| path>` | Supplies or overrides the `RigSpec` (`example_humanoid` or JSON path) when using `--pose` |
+| `--pose-camera` | *(flag)* | Snaps `camera` to the selected pose preset's `camera_hint` |
+| `--list-poses` | *(flag)* | Lists all available poses (from built-in catalog or `--pose-file`) and exits |
 
 ---
 
@@ -78,11 +93,12 @@ cargo build --release
 - **Skin Weights (`skin_weights`)**:
   - **4-bone (`stride = 32 B/vtx`)**: `float4 weights` (`@0..16`) + `uint4 bone_indices` (`@16..32`).
   - **8-bone (`stride = 64 B/vtx`)**: `float4 w0..3` (`@0..16`) + `float4 w4..7` (`@16..32`) + `uint4 b0..3` (`@32..48`) + `uint4 b4..7` (`@48..64`).
-- **glTF 2.0 Retargeting Conventions**:
-  - Bundled CC0 1.0 asset [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) (`380 KB`) contains 7 clips:
-    `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`.
-  - Automatically applies full `Rig → root(-90° X) → DEF-hips` FK, Mirror-X conjugation (`+X left → -X left`), A-pose ↔ T-pose arm bind offset (`a_pose_deg`, default `35.0°`), and **Swing-Twist Decomposition** on any joint whose name contains `twist` (case-insensitive, keeping 100% of limb swing + 50% axial twist).
-  - Spring-chain bones listed in `RigSpec.chains` are **never overwritten** by glTF motion — they stay free for `SpringBoneSolver`.
+- **Semantic Pose Solver (`src/pose.rs`) & glTF 2.0 Retargeter (`src/gltf_motion.rs`)**:
+  - Both drive the same 22-slot humanoid joint naming convention and **never overwrite** spring-chain bones listed in `RigSpec.chains` (leaving them free for `SpringBoneSolver`).
+  - **Twist helpers (`*twist*`)**: Automatically receive 100% of parent limb swing + 50% axial twist via swing-twist decomposition (`halve_axial_twist`).
+  - **Corrective / half-angle joint helpers (`*corrective*` / `*half*`)**: In `PoseSolver`, child bones whose names contain `corrective` or `half` (case-insensitive) automatically blend **50% SLERP** between their parent and the adjoining child limb (e.g. knee/elbow/hip/shoulder crease helpers) so deep bends deform smoothly without stepping.
+  - **Auto-grounding**: `PoseSolver` shifts the posed skeleton vertically so the lowest contact joint (`ground.contacts`) sits at `Y = 0 + ground.y_offset_m`.
+  - **glTF 2.0**: Bundled CC0 1.0 asset [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) (`380 KB`) applies full `Rig → root(-90° X) → DEF-hips` FK, Mirror-X conjugation (`+X left → -X left`), and A-pose ↔ T-pose arm bind offset (`a_pose_deg`, default `35.0°`).
 
 ---
 
@@ -95,16 +111,17 @@ cargo build --release
 | `clear_color` | `[f32; 4]` | RGBA background (masked out of bloom) |
 | `tonemap` | `"ingame"` *(default)* | Also `"ingame_legacy"`, `"srgb"`, `"reinhard"`, `"aces"` |
 | `exposure` / `bloom` | `1.0` / `"auto"` | `"bloom"` accepts `"auto"`, `"off"`, or float |
-| `shadow_mode` / `shadow_cmp` | `"lit"` or `"auto"` / `"le"` | Use `"lit"` when editing geometry or running motion sequences |
+| `shadow_mode` / `shadow_cmp` | `"lit"` or `"auto"` / `"le"` | `"auto"` switches to `"lit"` whenever `pose`, `sequence`, `skin_weights`, mesh edits, or lighting rotations are active |
 | `aa` | `"ssaa4x"` / `"ssaa2x"` / `"dlaa"` | See CLI `--aa` |
 | `camera` | `{ target_local, yaw_deg, pitch_deg, distance, fov_deg, roll_deg? }` | Orbit camera in character local space |
 | `lighting` | `{ preset?, follow_camera?, ambient_fill?, sheen_intensity?, sheen_power?, ... }` | `preset`: `"dump"\|"day"\|"night"\|"menu"\|"dorm"\|"indoor"\|"party"`. Set `follow_camera: true` for 360° orbit |
 | `draws` | `DrawSpec[]` | Include paired outline draws (`"cull": "front"`) sharing the same `skin_group` |
-| `sequence` | `SequenceSpec?` | Omit for single-frame static render; include for multi-frame physics/motion |
-| `output_png` | `string` | Required in static mode; ignored in sequence mode (uses `sequence.output_dir`) |
+| `pose` | `PoseSceneSpec?` | Include for single-frame static posed render (see 4.3a & [`examples/pose.example.json`](examples/pose.example.json)) |
+| `sequence` | `SequenceSpec?` | Include for multi-frame physics/motion (mutually exclusive with static `pose` — `sequence` takes precedence) |
+| `output_png` | `string` | Required in static & single-pose modes; ignored in sequence mode (uses `sequence.output_dir`) |
 
 ### 4.2 `draws[]` GPU Skinning Fields (Optional per Draw)
-Add these to any `DrawSpec` that should be dynamically skinned on the GPU during `sequence` playback. **Always set the same `"skin_group"` on companion Color + Outline + Sub-mesh draws that share the same VB0/weights** so Pass 2 runs **once per mesh**, not once per draw!
+Add these to any `DrawSpec` that should be dynamically skinned on the GPU during `pose` or `sequence` rendering. **Always set the same `"skin_group"` on companion Color + Outline + Sub-mesh draws that share the same VB0/weights** so Pass 2 runs **once per mesh**, not once per draw!
 
 ```json
 {
@@ -134,7 +151,30 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
 - `skin_phys_mask`: Optional 16 B/vtx mask buffer bound to `t103` for custom Pass-2 physics CS.
 - `skin_part_id`: Optional `u32` matching a `RigSpec.parts[].part_id` (e.g. separate hair palette); omit to use the canonical palette.
 
-### 4.3 `sequence` Block (`SequenceSpec`)
+### 4.3a `pose` Block (`PoseSceneSpec`) — Single-Frame Posed Render
+See [`examples/pose.example.json`](examples/pose.example.json) for a full copy-pasteable template.
+
+```json
+"pose": {
+  "rig": { "path": "./examples/rig.example.json" },
+  "preset": "pose_05",
+  "poses_path": null,
+  "facing_yaw_deg": 0.0,
+  "use_pose_camera": true,
+  "substep_hz": 240.0,
+  "warmup_frames": 25,
+  "native_mode": "solver",
+  "physics_cs": null,
+  "apply_root_to_cb1": true
+}
+```
+- `preset`: Built-in pose ID (`"pose_01"`..`"pose_25"`), number (`"1"`..`"25"`), or alias (e.g. `"prone_chin_prop"`, `"mermaid_sit_neat"`).
+- `poses_path`: Optional external pose catalog JSON path (overrides built-in `floor_poses_25.json`).
+- `use_pose_camera`: When `true` (or `--pose-camera`), replaces `scene.camera` with the pose's `camera_hint`.
+- `warmup_frames`: Number of 60 Hz SpringBone + optional `physics_cs` settling steps before capturing `output_png` (default `30`).
+- `native_mode`: Optional `"solver" | "rigid" | "recorded"` override for all spring chains.
+
+### 4.3b `sequence` Block (`SequenceSpec`)
 ```json
 "sequence": {
   "rig": { "path": "examples/rig.example.json" },
@@ -168,7 +208,7 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
 - `physics_cs` is **optional** (omit when testing pure CPU `SpringBone` without custom HLSL physics).
 - `frame_step`: Simulates **every** frame (`dt`) for accurate physics integration, but only renders every Nth frame to PNG (`frame_step: 1` renders all frames).
 
-### 4.4 `sequence.motion` — All 6 Supported Variants (`#[serde(tag = "type")]`)
+### 4.4 `sequence.motion` — All 7 Supported Variants (`#[serde(tag = "type")]`)
 
 1. **`gltf_jump_sequence`** (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`):
    ```json
@@ -213,9 +253,9 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
    *When `filter_part_id` and/or `filter_bone_count` are set, the loader automatically extracts the longest contiguous matching run from a multi-character ring buffer.*
 4. **`procedural`**:
    ```json
-   { "type": "procedural", "preset": "jump", "fps": 60.0, "duration_sec": 2.0 }
+   { "type": "procedural", "preset": "dynamic_jump", "fps": 60.0, "duration_sec": 1.8 }
    ```
-   `preset` values: `"idle" | "jump" | "walk" | "turn360" | "jump_walk_turn"`.
+   `preset` values: `"idle" | "jump" | "walk" | "turn360" | "jump_walk_turn" | "dynamic_jump"`.
 5. **`key_pose`**:
    ```json
    {
@@ -237,16 +277,32 @@ Add these to any `DrawSpec` that should be dynamically skinned on the GPU during
    ```json
    { "type": "static_dump", "cs_t2_path": "C:/path/to/cs-t2.buf", "fps": 60.0, "frames": 60 }
    ```
+7. **`pose_preset`** (hold a semantic pose preset, or smoothly transition from `"rest"` or another pose preset):
+   ```json
+   {
+     "type": "pose_preset",
+     "preset": "pose_05",
+     "poses_path": null,
+     "fps": 60.0,
+     "frames": 60,
+     "transition_from": "rest",
+     "transition_sec": 0.6,
+     "facing_yaw_deg": 0.0
+   }
+   ```
+   *Set `"transition_from": "pose_01"` (or `"rest"`) with `transition_sec > 0.0` to smoothly interpolate bone rotations and floor height across the first `transition_sec` seconds, then hold `preset` for the remaining frames.*
 
 ---
 
 ## 5. Authoring a Custom `RigSpec` for Any Character
 See [`examples/rig.example.json`](examples/rig.example.json) for a full copy-pasteable template.
 
-- **Exact joint names recognized by `GltfRetargeter`** (case-insensitive):
+- **Exact joint names recognized by `PoseSolver` & `GltfRetargeter`** (case-insensitive):
   - Spine/Head: `Pelvis`, `Spine1`, `Spine2`, `Chest`, `Neck`, `Head`
   - Left/Right limbs (`_L` and `_R`): `Shoulder_L/R`, `UpperArm_L/R`, `LowerArm_L/R`, `Hand_L/R`, `Thigh_L/R` *(or `UpperLeg_L/R`)*, `Shin_L/R` *(or `LowerLeg_L/R`, `Calf_L/R`)*, `Foot_L/R`, `Toes_L/R` *(or `Toe_L/R`)*
-  - Twist helpers: Any child joint whose name contains `twist` (e.g. `UpperArm_L_Twist1`, `LowerArm_L_Twist1`, `Thigh_L_Twist1`, `Shin_L_Twist1`) automatically receives **100% of its parent limb's swing + 50% axial twist** via swing-twist decomposition.
+  - **Twist helpers (`*twist*`)**: Any child joint whose name contains `twist` (e.g. `UpperArm_L_Twist1`, `LowerArm_L_Twist1`, `Thigh_L_Twist1`, `Shin_L_Twist1`) automatically receives **100% of its parent limb's swing + 50% axial twist** via swing-twist decomposition.
+  - **Corrective / half-angle helpers (`*corrective*` / `*half*`)**: Any child joint whose name contains `corrective` or `half` (e.g. `Knee_L_Corrective`, `Elbow_R_Half`) automatically blends **50% SLERP** between its parent and the adjoining child limb during `PoseSolver` evaluation so deep bends stay smooth.
+  - **Pivot accuracy tip for deep poses (`pose_01`..`pose_25`)**: Place `Shin_L/R` and `LowerArm_L/R` `rest_pivot` coordinates at the **true anatomical knee/elbow hinge seam** (weighted boundary between parent and child mesh rings), not the mid-segment vertex centroid — otherwise `130°–150°` knee bends will show a geometric step.
 - **Spring chains (`chains[]`)**:
   - `bones`: Root-to-tip array of bone IDs (1 bone for single-joint chest/accessory, N bones for hair/skirt/ribbon).
   - Every bone in `chains[].bones` **must** exist in `joints[]` with a valid `parent` and non-zero `rest_tail - rest_pivot` length (tip bones require explicit `rest_tail`).
@@ -259,7 +315,7 @@ See [`examples/rig.example.json`](examples/rig.example.json) for a full copy-pas
 ## 6. Custom Physics CS (`physics_cs`) HLSL Register Contract
 If a mod provides its own two-pass HLSL physics/skinning shaders, bind registers as follows:
 
-- **Pass 1 (`sequence.physics_cs.pass1_hlsl`)** — dispatched `(1, 1, 1)` strictly **once per frame**:
+- **Pass 1 (`physics_cs.pass1_hlsl`)** — dispatched `(1, 1, 1)` strictly **once per frame**:
   - `t102`: `ByteAddressBuffer Matrices` (64 B/bone row-major `Mat4` output of `SpringBoneSolver`)
   - `t120`: `Texture1D<float4> IniParams` (128×1):
     - `[89]` = `(dt_clamped, reset_flag, chest_scale, phys_strength)`
@@ -273,7 +329,7 @@ If a mod provides its own two-pass HLSL physics/skinning shaders, bind registers
 ---
 
 ## 7. Common Pitfalls & Agent Checklist
-1. **Always visually inspect rendered PNGs** (idle, jump apex, landing impact, recovery) — never rely solely on exit code 0 or CSV metrics.
-2. **Use `"shadow_mode": "lit"`** in motion/mesh-edit scenes so frozen dump cascade shadows do not project onto moving limbs.
+1. **Always visually inspect rendered PNGs** (floor contacts, knee/hip/elbow bends, idle, jump apex, landing impact) — never rely solely on exit code 0 or CSV metrics.
+2. **Use `"shadow_mode": "lit"`** (or `"auto"`) in posed/motion/mesh-edit scenes so frozen dump cascade shadows do not project onto moving limbs.
 3. **Deduplicate skinning with `"skin_group"`**: Color + Outline + Sub-mesh draws sharing one VB0 must share `"skin_group"` so Pass 2 only dispatches once.
-4. **Never commit proprietary files**: Do not include `shaders/*.bin`, `nvngx_dlss.dll`, mod buffers/textures, or `FrameAnalysis` dumps in public repos.
+4. **Never commit proprietary files**: Do not include `shaders/*.bin`, `nvngx_dlss.dll`, character models/meshes/buffers/textures, or `FrameAnalysis` dumps in public repos.

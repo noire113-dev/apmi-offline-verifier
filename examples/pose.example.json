@@ -1,0 +1,57 @@
+{
+  "shader_dir": "./shaders",
+  "width": 768,
+  "height": 1024,
+  "clear_color": [0.18, 0.21, 0.27, 1.0],
+  "tonemap": "ingame",
+  "exposure": 1.0,
+  "bloom": "auto",
+  "shadow_mode": "lit",
+  "shadow_cmp": "le",
+  "aa": "ssaa4x",
+  "camera": {
+    "target_local": [0.0, 0.35, 0.0],
+    "yaw_deg": 45.0,
+    "pitch_deg": 10.0,
+    "distance": 1.65,
+    "fov_deg": 35.0
+  },
+  "lighting": {
+    "preset": "day",
+    "follow_camera": true,
+    "ambient_fill": 0.548,
+    "sheen_intensity": 0.07,
+    "sheen_power": 3.0
+  },
+  "draws": [
+    {
+      "dump_dir": "C:/path/to/FrameAnalysis-dump",
+      "draw_id": "000100",
+      "cull": "none",
+      "vb0_path": "C:/path/to/mod/body_rest_vb0.buf",
+      "vb0_stride": 40,
+      "vb1_path": "C:/path/to/mod/body_texcoord.buf",
+      "vb1_stride": 16,
+      "ib_path": "C:/path/to/mod/body.ib",
+      "ib_format": "u32",
+      "skin_rest_vb0": "C:/path/to/mod/body_rest_vb0.buf",
+      "skin_weights": "C:/path/to/mod/body_weights.buf",
+      "skin_weights_stride": 32,
+      "skin_group": "main_body",
+      "tex_overrides": {
+        "0": "C:/path/to/mod/body_albedo.dds"
+      }
+    }
+  ],
+  "pose": {
+    "rig": { "path": "./examples/rig.example.json" },
+    "preset": "pose_05",
+    "use_pose_camera": true,
+    "facing_yaw_deg": 0.0,
+    "substep_hz": 240.0,
+    "warmup_frames": 25,
+    "native_mode": "solver",
+    "apply_root_to_cb1": true
+  },
+  "output_png": "output/pose_05.png"
+}

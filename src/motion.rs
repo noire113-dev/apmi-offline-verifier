@@ -6,8 +6,10 @@
 //! Palettes hold rest -> object space matrices, so an identity palette is the rest pose.
 
 use crate::gltf_motion::{
-    build_gltf_clip_sequence, build_gltf_jump_sequence, GltfJumpSequenceConfig, DEFAULT_A_POSE_DEG,
+    build_gltf_clip_sequence, build_gltf_jump_sequence, halve_axial_twist, limb_axis,
+    GltfJumpSequenceConfig, DEFAULT_A_POSE_DEG,
 };
+use crate::pose::build_pose_preset_frames;
 use crate::rig::RigSpec;
 use crate::xmath::{Mat4, Quat, Vec3};
 use anyhow::{bail, ensure, Context, Result};
@@ -439,6 +441,7 @@ pub enum ProceduralMotion {
     Walk,
     Turn360,
     JumpWalkTurn,
+    DynamicJump,
 }
 
 /// Rotation in the bone's rest frame. `pivot` defaults to the joint's `rest_pivot`.
@@ -475,6 +478,9 @@ fn default_frames() -> usize {
 }
 fn default_true() -> bool {
     true
+}
+fn default_one_frame() -> usize {
+    1
 }
 fn default_a_pose_deg() -> f64 {
     DEFAULT_A_POSE_DEG
@@ -539,6 +545,23 @@ pub enum MotionSpec {
         #[serde(flatten)]
         config: GltfJumpSequenceConfig,
     },
+    /// Rig-agnostic semantic pose preset (e.g. `pose_01`..`pose_25` or alias), optionally
+    /// smoothly transitioning from `"rest"` or another preset.
+    PosePreset {
+        preset: String,
+        #[serde(default)]
+        poses_path: Option<String>,
+        #[serde(default = "default_fps")]
+        fps: f64,
+        #[serde(default = "default_one_frame")]
+        frames: usize,
+        #[serde(default)]
+        transition_from: Option<String>,
+        #[serde(default)]
+        transition_sec: f64,
+        #[serde(default)]
+        facing_yaw_deg: f64,
+    },
 }
 
 /// Bone indices sorted so that every parent precedes its children. `parents` must be acyclic.
@@ -558,9 +581,9 @@ pub(crate) fn rigid_between(q: Quat, from: Vec3, to: Vec3) -> Mat4 {
 /// Hierarchy used to pose and interpolate palettes. Bones without a joint entry ride the pelvis.
 #[derive(Debug, Clone)]
 pub struct PaletteTopology {
-    parents: Vec<Option<usize>>,
-    order: Vec<usize>,
-    pivots: Vec<Vec3>,
+    pub(crate) parents: Vec<Option<usize>>,
+    pub(crate) order: Vec<usize>,
+    pub(crate) pivots: Vec<Vec3>,
 }
 
 impl PaletteTopology {
@@ -717,6 +740,24 @@ pub fn build_motion_frames(spec: &MotionSpec, rig: &RigSpec) -> Result<Vec<Motio
             *a_pose_deg,
         ),
         MotionSpec::GltfJumpSequence { config } => build_gltf_jump_sequence(rig, config),
+        MotionSpec::PosePreset {
+            preset,
+            poses_path,
+            fps,
+            frames,
+            transition_from,
+            transition_sec,
+            facing_yaw_deg,
+        } => build_pose_preset_frames(
+            rig,
+            preset,
+            poses_path.as_deref().map(Path::new),
+            *fps,
+            *frames,
+            transition_from.as_deref(),
+            *transition_sec,
+            *facing_yaw_deg,
+        ),
     }
 }
 
@@ -937,6 +978,20 @@ fn smoothstep_integral(t: f64, ramp: f64) -> f64 {
     }
 }
 
+const X_AXIS: Vec3 = Vec3::new(1.0, 0.0, 0.0);
+const Y_AXIS: Vec3 = Vec3::new(0.0, 1.0, 0.0);
+const Z_AXIS: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+fn axis_deg(axis: Vec3, deg: f64) -> Quat {
+    Quat::from_axis_angle(axis, deg.to_radians())
+}
+
+fn euler_quat([pitch, yaw, roll]: [f64; 3]) -> Quat {
+    axis_deg(Y_AXIS, yaw)
+        .mul(axis_deg(X_AXIS, pitch))
+        .mul(axis_deg(Z_AXIS, roll))
+}
+
 /// Additive body pose. Angles are degrees; triples are `[pitch, yaw, roll]` about +X, +Y, +Z,
 /// so positive pitch leans the torso forward and swings a leg backward.
 #[derive(Debug, Clone, Copy, Default)]
@@ -967,6 +1022,7 @@ impl BodyPose {
                 p.add_walk(t - COMBO_WALK_AT, Some(COMBO_WALK_SEC));
                 p.add_turn((t - COMBO_TURN_AT) / COMBO_TURN_SEC);
             }
+            ProceduralMotion::DynamicJump => {}
         }
         p
     }
@@ -1135,6 +1191,451 @@ impl BodyBones {
     }
 }
 
+// ---- Dynamic jump ------------------------------------------------------------------------
+
+pub(crate) const DYNAMIC_JUMP_SEC: f64 = 1.8;
+const DJ_CROUCH_AT: f64 = 0.32;
+const DJ_TAKEOFF_AT: f64 = 0.50;
+const DJ_TOUCHDOWN_AT: f64 = 1.12;
+const DJ_SQUASH_AT: f64 = 1.30;
+const DJ_AIR_SEC: f64 = DJ_TOUCHDOWN_AT - DJ_TAKEOFF_AT;
+const DJ_PEAK_M: f64 = 0.50;
+const DJ_SPEED: f64 = 4.0 * DJ_PEAK_M / DJ_AIR_SEC;
+const DJ_GRAVITY: f64 = 2.0 * DJ_SPEED / DJ_AIR_SEC;
+const DJ_TUCK_SEC: f64 = 0.12;
+const DJ_REACH_SEC: f64 = 0.14;
+const DJ_LEG_SEGMENT: f64 = 0.40;
+
+const DJ_KNEES: [(f64, f64); 5] = [
+    (0.0, 3.5),
+    (DJ_CROUCH_AT, 90.0),
+    (DJ_TAKEOFF_AT, 26.0),
+    (DJ_TOUCHDOWN_AT, 22.0),
+    (DJ_SQUASH_AT, 97.0),
+];
+
+type Keys<const N: usize> = [(f64, [f64; N])];
+
+const DJ_PELVIS: &Keys<4> = &[
+    (0.0, [0.0; 4]),
+    (0.30, [10.0, 4.0, -1.5, 0.10]),
+    (DJ_TAKEOFF_AT, [0.0, 3.0, 0.0, 0.0]),
+    (0.80, [4.0, 8.0, -3.0, 0.0]),
+    (DJ_TOUCHDOWN_AT, [3.0, 2.0, 0.0, 0.02]),
+    (DJ_SQUASH_AT, [9.0, -2.0, 1.0, 0.12]),
+    (DYNAMIC_JUMP_SEC, [0.0; 4]),
+];
+
+const DJ_SPINE: &Keys<3> = &[
+    (0.0, [0.0; 3]),
+    (0.30, [6.0, -1.5, 0.5]),
+    (0.51, [-2.0, -1.0, 0.0]),
+    (0.80, [3.0, -4.0, 1.0]),
+    (DJ_TOUCHDOWN_AT, [1.5, -1.0, 0.0]),
+    (1.32, [7.0, 1.0, -0.3]),
+    (DYNAMIC_JUMP_SEC, [0.0; 3]),
+];
+
+const DJ_HEAD: &Keys<3> = &[
+    (0.0, [0.0; 3]),
+    (0.30, [-11.0, 0.0, 0.0]),
+    (0.51, [2.5, 0.0, 0.0]),
+    (0.80, [-5.0, 2.0, 0.0]),
+    (DJ_TOUCHDOWN_AT, [-3.0, 0.5, 0.0]),
+    (1.32, [-11.0, 0.0, 0.0]),
+    (DYNAMIC_JUMP_SEC, [0.0; 3]),
+];
+
+const DJ_ARM_STAND: [f64; 5] = [15.0, 2.0, 12.0, 4.0, -4.5];
+const DJ_ARMS: [&Keys<5>; 2] = [
+    &[
+        (0.0, DJ_ARM_STAND),
+        (0.29, [21.0, -32.0, 30.0, -4.0, -3.0]),
+        (0.40, [38.0, 14.0, 24.0, 6.0, 6.0]),
+        (0.505, [105.0, 27.0, 21.0, -4.0, 26.0]),
+        (0.80, [66.0, -22.0, 42.0, 4.0, 12.0]),
+        (1.05, [65.0, 6.0, 38.0, 2.0, 8.0]),
+        (1.34, [17.0, 47.0, 36.0, 8.0, -2.0]),
+        (DYNAMIC_JUMP_SEC, DJ_ARM_STAND),
+    ],
+    &[
+        (0.0, DJ_ARM_STAND),
+        (0.29, [20.0, -30.0, 32.0, -4.0, -3.0]),
+        (0.40, [38.0, 16.0, 24.0, 6.0, 6.0]),
+        (0.505, [105.0, 29.0, 21.0, -4.0, 26.0]),
+        (0.80, [68.0, 38.0, 46.0, 4.0, 15.0]),
+        (1.05, [66.0, 14.0, 39.0, 2.0, 8.0]),
+        (1.34, [17.0, 48.0, 35.0, 8.0, -2.0]),
+        (DYNAMIC_JUMP_SEC, DJ_ARM_STAND),
+    ],
+];
+
+const DJ_STANCE: &Keys<2> = &[
+    (0.0, [0.0, 0.0]),
+    (0.34, [0.0, 5.0]),
+    (DJ_TAKEOFF_AT, [26.0, 0.0]),
+    (0.54, [32.0, 0.0]),
+    (DJ_TOUCHDOWN_AT, [18.0, 0.0]),
+    (1.18, [0.0, 3.0]),
+    (1.32, [0.0, 6.0]),
+    (DYNAMIC_JUMP_SEC, [0.0, 0.0]),
+];
+
+const DJ_AIR_LEGS: [&Keys<5>; 2] = [
+    &[
+        (DJ_TAKEOFF_AT, [12.0, 2.0, 25.0, 26.0, 0.0]),
+        (0.60, [26.0, 5.0, 43.0, 28.0, 5.0]),
+        (0.80, [67.0, 12.0, 102.0, 18.0, 8.0]),
+        (0.90, [60.0, 11.0, 92.0, 16.0, 6.0]),
+        (1.06, [19.0, 3.0, 29.0, 10.0, 2.0]),
+        (DJ_TOUCHDOWN_AT, [13.0, 1.0, 21.0, 8.0, 0.0]),
+    ],
+    &[
+        (DJ_TAKEOFF_AT, [10.0, 2.0, 25.0, 28.0, 0.0]),
+        (0.60, [14.0, 4.0, 33.0, 30.0, 6.0]),
+        (0.80, [38.0, 8.0, 69.0, 22.0, 8.0]),
+        (0.90, [35.0, 7.0, 64.0, 18.0, 6.0]),
+        (1.06, [15.0, 3.0, 26.0, 10.0, 2.0]),
+        (DJ_TOUCHDOWN_AT, [11.0, 1.0, 21.0, 8.0, 0.0]),
+    ],
+];
+
+type Knot = (f64, [f64; 3]);
+
+fn quintic(t: f64, (t0, [x0, v0, a0]): Knot, (t1, [x1, v1, a1]): Knot) -> f64 {
+    let h = t1 - t0;
+    let u = ((t - t0) / h).clamp(0.0, 1.0);
+    let (u2, u3, w) = (u * u, u * u * u, 1.0 - u);
+    x0 + (x1 - x0) * smootherstep(u)
+        + h * v0 * (u + u3 * (-6.0 + u * (8.0 - 3.0 * u)))
+        + h * v1 * u3 * (-4.0 + u * (7.0 - 3.0 * u))
+        + 0.5 * h * h * (a0 * u2 * w * w * w + a1 * u3 * w * w)
+}
+
+fn track<const N: usize>(keys: &Keys<N>, t: f64) -> [f64; N] {
+    let next = keys.partition_point(|k| k.0 <= t).clamp(1, keys.len() - 1);
+    std::array::from_fn(|c| {
+        let slope = |i: usize| (keys[i + 1].1[c] - keys[i].1[c]) / (keys[i + 1].0 - keys[i].0);
+        let knot = |i: usize| {
+            let mut velocity = 0.0;
+            if i > 0 && i + 1 < keys.len() {
+                let (a, b) = (slope(i - 1), slope(i));
+                if a * b > 0.0 {
+                    velocity = 2.0 * a * b / (a + b);
+                }
+            }
+            (keys[i].0, [keys[i].1[c], velocity, 0.0])
+        };
+        quintic(t, knot(next - 1), knot(next))
+    })
+}
+
+struct JumpArm {
+    bones: [Option<usize>; 4],
+    dir: Vec3,
+}
+
+struct JumpLeg {
+    bones: [Option<usize>; 4],
+    hip: Vec3,
+    knee: Vec3,
+    ankle: Vec3,
+    ball: Vec3,
+}
+
+impl JumpLeg {
+    fn reach_curve(&self) -> (f64, f64, f64) {
+        let (a, b) = (self.knee.sub(self.hip), self.ankle.sub(self.knee));
+        let ([ax, ay, az], [bx, by, bz]) = (a.0, b.0);
+        let (c, s) = (ay * by + az * bz, az * by - ay * bz);
+        (
+            s.atan2(c),
+            a.len_sq() + b.len_sq() + 2.0 * ax * bx,
+            2.0 * c.hypot(s),
+        )
+    }
+
+    fn planted_ankle(&self, heel_deg: f64) -> Vec3 {
+        let lifted = axis_deg(X_AXIS, heel_deg).rotate_vec3(self.ankle.sub(self.ball));
+        self.ball.add(lifted)
+    }
+
+    fn solve(&self, hip: Vec3, ankle: Vec3, knee_out_deg: f64) -> (Quat, Quat) {
+        let (stretched, m, p) = self.reach_curve();
+        let to = ankle.sub(hip);
+        let bend = stretched + ((to.len_sq() - m) / p).clamp(-1.0, 1.0).acos();
+        let knee = Quat::from_axis_angle(X_AXIS, bend);
+        let from = self
+            .knee
+            .sub(self.hip)
+            .add(knee.rotate_vec3(self.ankle.sub(self.knee)));
+        let thigh = axis_deg(to, -knee_out_deg).mul(Quat::shortest_arc(from, to));
+        (thigh, thigh.mul(knee))
+    }
+}
+
+struct DynamicJumper {
+    topo: PaletteTopology,
+    pelvis: Option<usize>,
+    spine: Vec<usize>,
+    head: Vec<usize>,
+    arms: [JumpArm; 2],
+    legs: [JumpLeg; 2],
+    twist_axis: Vec<Option<Vec3>>,
+    heights: [f64; DJ_KNEES.len()],
+}
+
+const SIDES: [(&str, f64); 2] = [("L", -1.0), ("R", 1.0)];
+
+impl DynamicJumper {
+    fn new(rig: &RigSpec) -> Self {
+        let topo = PaletteTopology::new(rig);
+        let joints = rig.joint_map();
+        let body = BodyBones::from_rig(rig);
+        let find = |names: &[&str], side: &str| {
+            names
+                .iter()
+                .find_map(|n| find_joint(rig, &[&format!("{n}_{side}")]))
+        };
+        let joint = |bone: Option<usize>| bone.and_then(|b| joints.get(&b));
+        let pivot = |bone| joint(bone).map(|j| Vec3(j.rest_pivot));
+        let tail = |bone| joint(bone).and_then(|j| j.rest_tail).map(Vec3);
+
+        let arms = SIDES.map(|(side, sx)| {
+            let bones = [
+                find(&["Shoulder"], side),
+                find(&["UpperArm"], side),
+                find(&["LowerArm"], side),
+                find(&["Hand"], side),
+            ];
+            let (s, c) = DEFAULT_A_POSE_DEG.to_radians().sin_cos();
+            let a_pose = Vec3::new(sx * c, -s, 0.0);
+            let dir = pivot(bones[1])
+                .and_then(|from| Some(pivot(bones[2]).or(tail(bones[1]))?.sub(from)))
+                .map_or(a_pose, |v| v.normalize_or(a_pose));
+            JumpArm { bones, dir }
+        });
+
+        let legs = SIDES.map(|(side, _)| {
+            let bones = [
+                find(&["Thigh", "UpperLeg"], side),
+                find(&["Shin", "Calf", "Knee", "LowerLeg"], side),
+                find(&["Foot"], side),
+                find(&["Toes", "Toe"], side),
+            ];
+            let below = |from: Vec3, to: Option<Vec3>| {
+                to.filter(|to| to.sub(from).len() > 0.01)
+                    .unwrap_or(from.add(Vec3::new(0.0, -DJ_LEG_SEGMENT, 0.0)))
+            };
+            let hip = pivot(bones[0])
+                .or(pivot(body.pelvis))
+                .unwrap_or(Vec3::zero());
+            let knee = below(hip, pivot(bones[1]).or(tail(bones[0])));
+            let ankle = below(knee, pivot(bones[2]).or(tail(bones[1])));
+            let ball = pivot(bones[3])
+                .or(tail(bones[2]))
+                .unwrap_or(ankle.add(Vec3::new(0.0, -0.05, 0.11)));
+            JumpLeg {
+                bones,
+                hip,
+                knee,
+                ankle,
+                ball,
+            }
+        });
+
+        let springs: HashSet<usize> = rig
+            .chains
+            .iter()
+            .flat_map(|c| c.bones.iter().copied())
+            .collect();
+        let mut twist_axis = vec![None; rig.canonical_bone_count];
+        for j in &rig.joints {
+            if j.name.to_ascii_lowercase().contains("twist") && !springs.contains(&j.id) {
+                twist_axis[j.id] = j.parent.map(|limb| limb_axis(joints.get(&limb).copied()));
+            }
+        }
+
+        let mut jumper = DynamicJumper {
+            topo,
+            pelvis: body.pelvis,
+            spine: body.spine,
+            head: body.head,
+            arms,
+            legs,
+            twist_axis,
+            heights: [0.0; DJ_KNEES.len()],
+        };
+        jumper.heights = DJ_KNEES.map(|(t, knee_deg)| jumper.standing_height(t, knee_deg));
+        jumper
+    }
+
+    fn hips(&self, t: f64) -> (Quat, [Vec3; 2]) {
+        let [pitch, yaw, roll, back] = track(DJ_PELVIS, t);
+        let (q, center) = match self.pelvis {
+            Some(b) => (euler_quat([pitch, yaw, roll]), self.topo.pivots[b]),
+            None => (Quat::identity(), Vec3::zero()),
+        };
+        let shifted = center.add(Vec3::new(0.0, 0.0, -back));
+        let hips = [0, 1].map(|side| {
+            let hip = self.legs[side].hip;
+            q.rotate_vec3(hip.sub(center)).add(shifted)
+        });
+        (q, hips)
+    }
+
+    fn standing_height(&self, t: f64, knee_deg: f64) -> f64 {
+        let (_, hips) = self.hips(t);
+        let [heel, _] = track(DJ_STANCE, t);
+        self.legs
+            .iter()
+            .zip(hips)
+            .map(|(leg, hip)| {
+                let (_, m, p) = leg.reach_curve();
+                let to = leg.planted_ankle(heel).sub(hip);
+                let reach_sq = m + p * knee_deg.to_radians().cos();
+                let drop_sq = reach_sq - to.0[0] * to.0[0] - to.0[2] * to.0[2];
+                drop_sq.max(0.0).sqrt() + to.0[1]
+            })
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    fn pelvis_height(&self, t: f64) -> f64 {
+        let [stand, crouch, takeoff, touchdown, squash] = self.heights;
+        let still = |time: f64, y: f64| (time, [y, 0.0, 0.0]);
+        let moving = |time: f64, y: f64, speed: f64| (time, [y, speed, -DJ_GRAVITY]);
+        let (from, to) = if t < DJ_CROUCH_AT {
+            (still(0.0, stand), still(DJ_CROUCH_AT, crouch))
+        } else if t < DJ_TAKEOFF_AT {
+            (
+                still(DJ_CROUCH_AT, crouch),
+                moving(DJ_TAKEOFF_AT, takeoff, DJ_SPEED),
+            )
+        } else if t < DJ_TOUCHDOWN_AT {
+            (
+                still(DJ_TAKEOFF_AT, takeoff),
+                still(DJ_TOUCHDOWN_AT, touchdown),
+            )
+        } else if t < DJ_SQUASH_AT {
+            (
+                moving(DJ_TOUCHDOWN_AT, touchdown, -DJ_SPEED),
+                still(DJ_SQUASH_AT, squash),
+            )
+        } else {
+            (still(DJ_SQUASH_AT, squash), still(DYNAMIC_JUMP_SEC, stand))
+        };
+        quintic(t, from, to)
+    }
+
+    fn rotations(&self, t: f64, height: f64) -> Vec<Option<Quat>> {
+        let mut rot = vec![None; self.topo.order.len()];
+        let mut set = |bone: Option<usize>, q: Quat| {
+            if let Some(b) = bone {
+                rot[b] = Some(q);
+            }
+        };
+
+        let (pelvis, hips) = self.hips(t);
+        set(self.pelvis, pelvis);
+        let mut climb = |bones: &[usize], base: Quat, step: Quat, steps: usize| {
+            let mut q = base;
+            for above in (0..steps).rev() {
+                q = q.mul(step);
+                if above < bones.len() {
+                    set(Some(bones[bones.len() - 1 - above]), q);
+                }
+            }
+            q
+        };
+        let chest = climb(&self.spine, pelvis, euler_quat(track(DJ_SPINE, t)), 3);
+        climb(&self.head, chest, euler_quat(track(DJ_HEAD, t)), 2);
+
+        for ((arm, keys), (_, sx)) in self.arms.iter().zip(DJ_ARMS).zip(SIDES) {
+            let [out, forward, elbow, wrist, lift] = track(keys, t);
+            let tilt = Vec3::new(sx * out, 0.0, forward);
+            let (s, c) = tilt.len().to_radians().sin_cos();
+            let aim = tilt
+                .normalize_or(Vec3::zero())
+                .mul_scalar(s)
+                .add(Vec3::new(0.0, -c, 0.0));
+            let protract = (0.30 * forward).clamp(-12.0, 16.0);
+            let clavicle = axis_deg(Y_AXIS, -sx * protract).mul(axis_deg(Z_AXIS, sx * lift));
+            let swing = Quat::shortest_arc(arm.dir, clavicle.conjugate().rotate_vec3(aim));
+            let hinge = arm.dir.cross(Z_AXIS);
+            let shoulder = chest.mul(clavicle);
+            let upper = shoulder.mul(swing);
+            let lower = upper.mul(axis_deg(hinge, elbow));
+            let hand = lower.mul(axis_deg(hinge, wrist));
+            for (bone, q) in arm.bones.into_iter().zip([shoulder, upper, lower, hand]) {
+                set(bone, q);
+            }
+        }
+
+        let air = smootherstep((t - DJ_TAKEOFF_AT) / DJ_TUCK_SEC)
+            - smootherstep((t - (DJ_TOUCHDOWN_AT - DJ_REACH_SEC)) / DJ_REACH_SEC);
+        let [heel, knee_out] = track(DJ_STANCE, t);
+        for (side, (leg, (_, sx))) in self.legs.iter().zip(SIDES).enumerate() {
+            let hip = hips[side].add(Vec3::new(0.0, height, 0.0));
+            let (thigh, shin) = leg.solve(hip, leg.planted_ankle(heel), sx * knee_out);
+            let planted = [thigh, shin, axis_deg(X_AXIS, heel), Quat::identity()];
+
+            let [flex, abduct, knee, foot, toes] = track(DJ_AIR_LEGS[side], t);
+            let tuck = [
+                axis_deg(X_AXIS, -flex).mul(axis_deg(Z_AXIS, sx * abduct)),
+                axis_deg(X_AXIS, knee),
+                axis_deg(X_AXIS, foot),
+                axis_deg(X_AXIS, toes),
+            ];
+            let (mut parent, mut planted_parent) = (pelvis, pelvis);
+            for ((bone, planted), tuck) in leg.bones.into_iter().zip(planted).zip(tuck) {
+                let local = planted_parent.conjugate().mul(planted);
+                parent = parent.mul(local.slerp(tuck, air));
+                planted_parent = planted;
+                set(bone, parent);
+            }
+        }
+        rot
+    }
+
+    fn sample(&self, t: f64) -> (Vec3, Vec<Mat4>) {
+        let t = t.rem_euclid(DYNAMIC_JUMP_SEC);
+        let height = self.pelvis_height(t);
+        let [_, _, _, back] = track(DJ_PELVIS, t);
+        let shift = Vec3::new(0.0, height, -back);
+        let air = ((t - DJ_TAKEOFF_AT) / DJ_AIR_SEC).clamp(0.0, 1.0);
+        let mut world_pos = Vec3::new(0.0, 4.0 * DJ_PEAK_M * air * (1.0 - air), 0.0);
+        if self.pelvis.is_none() {
+            world_pos = world_pos.add(shift);
+        }
+
+        let driven = self.rotations(t, height);
+        let n = self.topo.order.len();
+        let mut rot = vec![Quat::identity(); n];
+        let mut palette = vec![Mat4::identity(); n];
+        for &b in &self.topo.order {
+            let parent = self.topo.parents[b];
+            let helper = self.twist_axis[b].and_then(|axis| {
+                let limb = parent?;
+                let base = self.topo.parents[limb].map_or(Quat::identity(), |p| rot[p]);
+                Some(halve_axial_twist(base, rot[limb], axis))
+            });
+            let Some(q) = driven[b].or(helper) else {
+                if let Some(p) = parent {
+                    (rot[b], palette[b]) = (rot[p], palette[p]);
+                }
+                continue;
+            };
+            let pivot = self.topo.pivots[b];
+            let mut to = parent.map_or(pivot, |p| palette[p].transform_point(pivot));
+            if self.pelvis == Some(b) {
+                to = to.add(shift);
+            }
+            (rot[b], palette[b]) = (q, rigid_between(q, pivot, to));
+        }
+        (world_pos, palette)
+    }
+}
+
 fn procedural_frames(
     preset: ProceduralMotion,
     fps: f64,
@@ -1154,9 +1655,31 @@ fn procedural_frames(
     let natural = match preset {
         ProceduralMotion::Jump => JUMP_SEC,
         ProceduralMotion::JumpWalkTurn => COMBO_SEC,
+        ProceduralMotion::DynamicJump => DYNAMIC_JUMP_SEC,
         _ => 0.0,
     };
     let rate = (natural / duration).max(1.0);
+
+    if preset == ProceduralMotion::DynamicJump {
+        let jumper = DynamicJumper::new(rig);
+        return Ok((0..count)
+            .map(|i| {
+                let time_sec = i as f64 / fps;
+                let (world_pos, palette) = jumper.sample(time_sec * rate);
+                MotionFrame {
+                    dt: 1.0 / fps,
+                    time_sec,
+                    root: RootPose {
+                        world_pos,
+                        facing_yaw: 0.0,
+                        cb1_valid: true,
+                    },
+                    palette,
+                    is_party: rig.is_party,
+                }
+            })
+            .collect());
+    }
 
     let topo = PaletteTopology::new(rig);
     let bones = BodyBones::from_rig(rig);

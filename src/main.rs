@@ -34,6 +34,7 @@ mod dlss;
 mod dx11;
 mod gltf_motion;
 mod motion;
+mod pose;
 mod rig;
 mod sequence;
 mod shex;
@@ -360,6 +361,11 @@ pub(crate) struct CliOverrides {
     pub(crate) native_mode: Option<rig::NativeBoneMode>,
     pub(crate) phys_strength: Option<f32>,
     pub(crate) compare_apmr: Option<PathBuf>,
+    pub(crate) pose: Option<String>,
+    pub(crate) pose_file: Option<PathBuf>,
+    pub(crate) pose_rig: Option<String>,
+    pub(crate) pose_camera: bool,
+    pub(crate) list_poses: bool,
     scenes: Vec<String>,
 }
 
@@ -465,22 +471,54 @@ fn parse_cli() -> Result<CliOverrides> {
                     .ok_or_else(|| anyhow!("--compare-apmr requires an APMR .buf path"))?;
                 ov.compare_apmr = Some(PathBuf::from(v));
             }
+            "--pose" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--pose requires a pose id or alias (e.g. pose_05 or 5)"))?;
+                ov.pose = Some(v.clone());
+            }
+            "--pose-file" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--pose-file requires a pose catalog JSON path"))?;
+                ov.pose_file = Some(PathBuf::from(v));
+            }
+            "--pose-rig" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| anyhow!("--pose-rig requires a rig preset name or JSON path"))?;
+                ov.pose_rig = Some(v.clone());
+            }
+            "--pose-camera" => {
+                ov.pose_camera = true;
+            }
+            "--list-poses" => {
+                ov.list_poses = true;
+            }
             "-h" | "--help" => {
                 println!(
                     "Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]\n\
                      Options:\n\
                        --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>\n\
                        --bloom <auto|off|FLOAT>         (default: auto = 1.0x)\n\
-                       --shader-dir <path>              (default: <exe_dir>\\shaders)\n\
+                       --shader-dir <path>              (default: <exe_dir>\\shaders or .\\shaders)\n\
                        --shader-cache-dir <path>        (optional fallback ShaderCache for *_regex.bin)\n\
-                       --dlss-dir <path>                (default: E:\\Game\\AzurPromilia)\n\
+                       --dlss-dir <path>                (default: <exe_dir> or .)\n\
                        --dlss-preset <K|J|L|M|default>  (default: K, DLSS 4 Transformer)\n\
                        --dlss-auto-exposure <true|false> (default: false)\n\
                        --dlss-jitter-sign <1|-1>        (default: 1)\n\
                        --temporal-frames <N>            (default: auto per DLSS scale / 16)\n\
                        --native-mode <rigid|solver|recorded> (sequence SpringBone chain mode override)\n\
                        --phys-strength <FLOAT>          (sequence custom physics CS strength override)\n\
-                       --compare-apmr <path>            (compare solved sequence against recorded APMR .buf)"
+                       --compare-apmr <path>            (compare solved sequence against recorded APMR .buf)\n\
+                       --pose <id|alias>                (apply a semantic pose preset, e.g. pose_01..pose_25)\n\
+                       --pose-file <path>               (external pose catalog JSON overriding built-in presets)\n\
+                       --pose-rig <preset|path>         (rig preset or JSON path when using --pose)\n\
+                       --pose-camera                    (snap camera to the pose preset's recommended view)\n\
+                       --list-poses                     (list available pose presets and exit)"
                 );
                 std::process::exit(0);
             }
@@ -489,7 +527,7 @@ fn parse_cli() -> Result<CliOverrides> {
         }
         i += 1;
     }
-    if ov.scenes.is_empty() {
+    if ov.scenes.is_empty() && !ov.list_poses {
         bail!("Usage: apmi-offline-verifier [--aa <mode>] <scene.json> [scene2.json ...]");
     }
     Ok(ov)
@@ -497,7 +535,7 @@ fn parse_cli() -> Result<CliOverrides> {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct CameraSpec {
-    /// Target point in character local space (e.g. [0.0, 1.03, 0.05] for Shalle's belly)
+    /// Target point in character local space (e.g. [0.0, 1.0, 0.0] for character center)
     pub(crate) target_local: [f32; 3],
     /// Orbit yaw around character front in degrees (0 = dead front, +35 = right 3/4, -35 = left 3/4)
     #[serde(default)]
@@ -699,6 +737,8 @@ pub(crate) struct SceneSpec {
     pub(crate) draws: Vec<DrawSpec>,
     #[serde(default)]
     output_png: String,
+    #[serde(default)]
+    pose: Option<sequence::PoseSceneSpec>,
     #[serde(default)]
     sequence: Option<sequence::SequenceSpec>,
 }
@@ -2124,7 +2164,12 @@ fn resolve_effective_shadow_mode(
         ShadowMode::Lit => ShadowMode::Lit,
         ShadowMode::Dump => ShadowMode::Dump,
         ShadowMode::Auto => {
-            let geom_overridden = scene.draws.iter().any(|d| d.vb0_path.is_some());
+            let geom_overridden = scene
+                .draws
+                .iter()
+                .any(|d| d.vb0_path.is_some() || d.skin_weights.is_some())
+                || scene.pose.is_some()
+                || scene.sequence.is_some();
             let cam_sun_rot = scene
                 .camera
                 .as_ref()
@@ -3128,16 +3173,43 @@ fn downsample_box_linear(src: &[[f32; 4]], out_w: u32, out_h: u32, scale: u32) -
     dst
 }
 
+fn rig_source_from_cli(spec: &str) -> sequence::RigSource {
+    let p = Path::new(spec);
+    if p.exists() || spec.ends_with(".json") || spec.contains('\\') || spec.contains('/') {
+        sequence::RigSource::Path {
+            path: spec.to_string(),
+        }
+    } else {
+        sequence::RigSource::Preset {
+            preset: spec.to_string(),
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli()?;
+    if cli.list_poses {
+        let cat = pose::PoseCatalog::load_or_builtin(cli.pose_file.as_deref())?;
+        println!("Available pose presets ({}):", cat.poses.len());
+        for p in &cat.poses {
+            let aliases = if p.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" [aliases: {}]", p.aliases.join(", "))
+            };
+            println!("  {:8} ({:10}) {}{}", p.id, p.category, p.name, aliases);
+        }
+        return Ok(());
+    }
+
     let mut dx = Dx11Renderer::new()?;
     let mut dlss_ctx: Option<NgxDlssContext> = None;
 
     for spec_path in &cli.scenes {
         let raw = fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path))?;
-        let scene: SceneSpec =
+        let mut scene: SceneSpec =
             serde_json::from_str(&raw).with_context(|| format!("parse {}", spec_path))?;
-        render_scene(&mut dx, &mut dlss_ctx, &scene, &cli)?;
+        render_scene(&mut dx, &mut dlss_ctx, &mut scene, &cli)?;
     }
     Ok(())
 }
@@ -3145,9 +3217,112 @@ fn main() -> Result<()> {
 fn render_scene(
     dx: &mut Dx11Renderer,
     dlss_ctx: &mut Option<NgxDlssContext>,
-    scene: &SceneSpec,
+    scene: &mut SceneSpec,
     cli: &CliOverrides,
 ) -> Result<()> {
+    if let Some(ref cli_pose) = cli.pose {
+        if let Some(ref mut ps) = scene.pose {
+            ps.preset = cli_pose.clone();
+            if let Some(ref pf) = cli.pose_file {
+                ps.poses_path = Some(pf.display().to_string());
+            }
+            if let Some(ref pr) = cli.pose_rig {
+                ps.rig = rig_source_from_cli(pr);
+            }
+            if cli.pose_camera {
+                ps.use_pose_camera = true;
+            }
+        } else if let Some(ref mut seq) = scene.sequence {
+            if let motion::MotionSpec::PosePreset {
+                ref mut preset,
+                ref mut poses_path,
+                ..
+            } = seq.motion
+            {
+                *preset = cli_pose.clone();
+                if let Some(ref pf) = cli.pose_file {
+                    *poses_path = Some(pf.display().to_string());
+                }
+            } else {
+                seq.motion = motion::MotionSpec::PosePreset {
+                    preset: cli_pose.clone(),
+                    poses_path: cli.pose_file.as_ref().map(|p| p.display().to_string()),
+                    fps: 60.0,
+                    frames: 1,
+                    transition_from: None,
+                    transition_sec: 0.0,
+                    facing_yaw_deg: 0.0,
+                };
+            }
+            if let Some(ref pr) = cli.pose_rig {
+                seq.rig = rig_source_from_cli(pr);
+            }
+        } else {
+            let rig_str = cli
+                .pose_rig
+                .as_deref()
+                .ok_or_else(|| anyhow!("--pose on a scene without `pose` or `sequence` requires --pose-rig <preset|path>"))?;
+            scene.pose = Some(sequence::PoseSceneSpec {
+                rig: rig_source_from_cli(rig_str),
+                preset: cli_pose.clone(),
+                poses_path: cli.pose_file.as_ref().map(|p| p.display().to_string()),
+                facing_yaw_deg: 0.0,
+                use_pose_camera: cli.pose_camera,
+                substep_hz: 240.0,
+                warmup_frames: 30,
+                native_mode: cli.native_mode,
+                physics_cs: None,
+                apply_root_to_cb1: true,
+            });
+        }
+    }
+
+    let active_pose_for_cam: Option<(String, Option<PathBuf>, bool)> = if let Some(ref ps) = scene.pose {
+        Some((
+            ps.preset.clone(),
+            cli.pose_file
+                .clone()
+                .or_else(|| ps.poses_path.as_ref().map(PathBuf::from)),
+            ps.use_pose_camera || cli.pose_camera,
+        ))
+    } else if let Some(ref seq) = scene.sequence {
+        if let motion::MotionSpec::PosePreset {
+            ref preset,
+            ref poses_path,
+            ..
+        } = seq.motion
+        {
+            Some((
+                preset.clone(),
+                cli.pose_file
+                    .clone()
+                    .or_else(|| poses_path.as_ref().map(PathBuf::from)),
+                cli.pose_camera,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some((preset_id, catalog_path, true)) = active_pose_for_cam {
+        let cat = pose::PoseCatalog::load_or_builtin(catalog_path.as_deref())?;
+        let def = cat.find(&preset_id)?;
+        if let Some(ref hint) = def.camera_hint {
+            let sun_yaw_offset_deg = scene.camera.as_ref().and_then(|c| c.sun_yaw_offset_deg);
+            let roll_deg = scene.camera.as_ref().and_then(|c| c.roll_deg);
+            scene.camera = Some(CameraSpec {
+                target_local: hint.target_local,
+                yaw_deg: hint.yaw_deg,
+                pitch_deg: hint.pitch_deg,
+                distance: hint.distance,
+                fov_deg: hint.fov_deg,
+                sun_yaw_offset_deg,
+                roll_deg,
+            });
+        }
+    }
     let out_w = scene.width;
     let out_h = scene.height;
     if out_w == 0 || out_h == 0 || out_w > D3D11_MAX_TEX2D_DIM || out_h > D3D11_MAX_TEX2D_DIM {
@@ -3421,6 +3596,44 @@ fn render_scene(
                 dlss_ctx,
                 scene,
                 seq,
+                cli,
+                out_w,
+                out_h,
+                render_w,
+                render_h,
+                aa_mode,
+                tonemap_mode,
+                lighting_preset,
+                shadow_mode,
+                shadow_cmp,
+                bloom_scale,
+                dlss_preset,
+                dlss_auto_exposure,
+                dlss_jitter_sign,
+                temporal_frames,
+                &rt0_tex,
+                &rtv0,
+                &ds_tex,
+                &dsv,
+                &dss,
+                &clamp_samp,
+                scene_uses_stencil,
+                &mut prepared,
+                max_ps_srvs,
+                max_vs_srvs,
+            );
+        }
+
+        if let Some(ref pose_spec) = scene.pose {
+            if scene.output_png.trim().is_empty() {
+                bail!("Pose scene requires non-empty 'output_png'");
+            }
+            return sequence::render_single_pose(
+                dx,
+                dlss_ctx,
+                scene,
+                pose_spec,
+                Path::new(&scene.output_png),
                 cli,
                 out_w,
                 out_h,

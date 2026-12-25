@@ -530,6 +530,45 @@ fn mirror_x(q: Quat) -> Quat {
     }
 }
 
+/// Rest direction of a limb bone, straight down when its tail is unknown.
+pub(crate) fn limb_axis(limb: Option<&crate::rig::JointSpec>) -> Vec3 {
+    let down = Vec3::new(0.0, -1.0, 0.0);
+    limb.and_then(|j| j.rest_tail.map(|t| Vec3(t).sub(Vec3(j.rest_pivot))))
+        .map_or(down, |v| v.normalize_or(down))
+}
+
+/// Rotation of a twist helper: swing-twist decomposition of `limb_parent^-1 * limb` about
+/// `axis_rest` that keeps 100% of the swing and takes only 50% of the axial twist.
+pub(crate) fn halve_axial_twist(limb_parent: Quat, limb: Quat, axis_rest: Vec3) -> Quat {
+    let mut q_delta = limb_parent.conjugate().mul(limb);
+    if q_delta.w < 0.0 {
+        q_delta = Quat {
+            x: -q_delta.x,
+            y: -q_delta.y,
+            z: -q_delta.z,
+            w: -q_delta.w,
+        };
+    }
+    let d = q_delta.x * axis_rest.0[0] + q_delta.y * axis_rest.0[1] + q_delta.z * axis_rest.0[2];
+    let twist_raw = Quat {
+        x: axis_rest.0[0] * d,
+        y: axis_rest.0[1] * d,
+        z: axis_rest.0[2] * d,
+        w: q_delta.w,
+    };
+    let n2 = twist_raw.x * twist_raw.x
+        + twist_raw.y * twist_raw.y
+        + twist_raw.z * twist_raw.z
+        + twist_raw.w * twist_raw.w;
+    let q_twist = if n2 > 1e-18 {
+        twist_raw.normalize()
+    } else {
+        Quat::identity()
+    };
+    let q_half_twist = Quat::identity().slerp(q_twist, 0.5);
+    limb.mul(q_half_twist.conjugate())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Source {
     node: usize,
@@ -731,37 +770,7 @@ impl GltfRetargeter {
                     axis_rest,
                     pivot,
                 } => {
-                    // Swing-twist decomposition of `rot[limb_parent]^-1 * rot[limb]` about
-                    // `axis_rest`: keep 100% of swing, take only 50% of axial twist.
-                    let mut q_delta = rot[limb_parent].conjugate().mul(rot[limb]);
-                    if q_delta.w < 0.0 {
-                        q_delta = Quat {
-                            x: -q_delta.x,
-                            y: -q_delta.y,
-                            z: -q_delta.z,
-                            w: -q_delta.w,
-                        };
-                    }
-                    let d = q_delta.x * axis_rest.0[0]
-                        + q_delta.y * axis_rest.0[1]
-                        + q_delta.z * axis_rest.0[2];
-                    let twist_raw = Quat {
-                        x: axis_rest.0[0] * d,
-                        y: axis_rest.0[1] * d,
-                        z: axis_rest.0[2] * d,
-                        w: q_delta.w,
-                    };
-                    let n2 = twist_raw.x * twist_raw.x
-                        + twist_raw.y * twist_raw.y
-                        + twist_raw.z * twist_raw.z
-                        + twist_raw.w * twist_raw.w;
-                    let q_twist = if n2 > 1e-18 {
-                        twist_raw.normalize()
-                    } else {
-                        Quat::identity()
-                    };
-                    let q_half_twist = Quat::identity().slerp(q_twist, 0.5);
-                    let q = rot[limb].mul(q_half_twist.conjugate());
+                    let q = halve_axial_twist(rot[limb_parent], rot[limb], axis_rest);
                     (q, rigid_between(q, pivot, palette[limb].transform_point(pivot)))
                 }
                 Drive::Follow(p) => (rot[p], palette[p]),

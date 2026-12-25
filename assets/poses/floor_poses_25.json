@@ -1,0 +1,3166 @@
+{
+  "version": 1,
+  "poses": [
+    {
+      "id": "pose_01",
+      "aliases": [
+        "1",
+        "01",
+        "kneel_arch_back",
+        "kneel_look_up"
+      ],
+      "name": "Kneel Arch Back Looking Up",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          -0.244,
+          0.349,
+          0.169
+        ],
+        "yaw_deg": 124.4,
+        "pitch_deg": 8.0,
+        "distance": 1.55,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          55.7,
+          -18.7,
+          -7.5
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -38.6,
+          23.2,
+          -7.5
+        ],
+        "spine1_deg": [
+          2.4,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -1.1,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -13.6,
+          36.1,
+          11.6
+        ],
+        "head_deg": [
+          -6.6,
+          29.1,
+          5.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": -7.2,
+        "forward_deg": 30.1,
+        "twist_deg": -10.7,
+        "elbow_deg": 1.6,
+        "forearm_twist_deg": 90.0,
+        "wrist_extend_deg": 67.3,
+        "wrist_side_deg": -3.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 1.2,
+        "clavicle_forward_deg": 0.8,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -20.4,
+        "forward_deg": 28.3,
+        "twist_deg": -9.9,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 89.1,
+        "wrist_extend_deg": 63.2,
+        "wrist_side_deg": -4.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.6,
+        "clavicle_forward_deg": -1.4,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 126.6,
+        "hip_abduct_deg": 20.2,
+        "hip_twist_deg": -44.8,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": -6.1,
+        "ankle_roll_deg": -4.8,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 126.3,
+        "hip_abduct_deg": 14.2,
+        "hip_twist_deg": 51.3,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": 0.6,
+        "ankle_roll_deg": -3.7,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.01,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_02",
+      "aliases": [
+        "2",
+        "02",
+        "all_fours_rear_arch",
+        "kneel_hips_back"
+      ],
+      "name": "All Fours Rear Hips High",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          -0.098,
+          0.396,
+          0.104
+        ],
+        "yaw_deg": 149.4,
+        "pitch_deg": 12.3,
+        "distance": 1.575,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          68.6,
+          -5.7,
+          -4.3
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -31.2,
+          6.1,
+          1.2
+        ],
+        "spine1_deg": [
+          1.5,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          0.7,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          7.9,
+          38.4,
+          -1.1
+        ],
+        "head_deg": [
+          7.0,
+          38.4,
+          0.0
+        ]
+      },
+      "arm_l": {
+        "out_deg": 14.3,
+        "forward_deg": -10.0,
+        "twist_deg": -5.3,
+        "elbow_deg": 79.7,
+        "forearm_twist_deg": -48.6,
+        "wrist_extend_deg": 29.2,
+        "wrist_side_deg": -4.7,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.9,
+        "clavicle_forward_deg": -1.7,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 12.7,
+        "forward_deg": -11.2,
+        "twist_deg": -6.6,
+        "elbow_deg": 88.8,
+        "forearm_twist_deg": -49.4,
+        "wrist_extend_deg": 30.3,
+        "wrist_side_deg": -6.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.0,
+        "clavicle_forward_deg": -1.5,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 108.2,
+        "hip_abduct_deg": 21.9,
+        "hip_twist_deg": -17.4,
+        "knee_deg": 141.7,
+        "ankle_pitch_deg": -17.1,
+        "ankle_yaw_deg": 7.6,
+        "ankle_roll_deg": -8.4,
+        "toe_deg": -45.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 112.2,
+        "hip_abduct_deg": 17.4,
+        "hip_twist_deg": 28.5,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": -19.7,
+        "ankle_yaw_deg": -20.0,
+        "ankle_roll_deg": -0.4,
+        "toe_deg": -45.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.012,
+        "contacts": [
+          "Shin_L",
+          "Toes_L",
+          "Shin_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_03",
+      "aliases": [
+        "3",
+        "03",
+        "kneel_hands_front",
+        "w_sit_upright"
+      ],
+      "name": "Kneeling Hands Placed Front",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          0.032,
+          0.342,
+          0.059
+        ],
+        "yaw_deg": -45.7,
+        "pitch_deg": 8.0,
+        "distance": 1.55,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          56.9,
+          15.6,
+          1.5
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -59.1,
+          -10.5,
+          -1.1
+        ],
+        "spine1_deg": [
+          1.7,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -8.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -6.0,
+          -18.9,
+          6.2
+        ],
+        "head_deg": [
+          13.0,
+          -20.4,
+          3.7
+        ]
+      },
+      "arm_l": {
+        "out_deg": -15.3,
+        "forward_deg": -4.7,
+        "twist_deg": 51.1,
+        "elbow_deg": 7.9,
+        "forearm_twist_deg": 71.1,
+        "wrist_extend_deg": 80.8,
+        "wrist_side_deg": -1.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 4.5,
+        "clavicle_forward_deg": 6.1,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -5.3,
+        "forward_deg": 11.7,
+        "twist_deg": 0.0,
+        "elbow_deg": 4.0,
+        "forearm_twist_deg": 90.0,
+        "wrist_extend_deg": 56.0,
+        "wrist_side_deg": -4.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 3.1,
+        "clavicle_forward_deg": 3.6,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 133.3,
+        "hip_abduct_deg": 16.3,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 58.1,
+        "ankle_yaw_deg": -4.9,
+        "ankle_roll_deg": -2.0,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 132.1,
+        "hip_abduct_deg": 6.6,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 57.2,
+        "ankle_yaw_deg": -3.1,
+        "ankle_roll_deg": -1.5,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.006,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_04",
+      "aliases": [
+        "4",
+        "04",
+        "all_fours_front_lean",
+        "crawl_forward"
+      ],
+      "name": "All Fours Leaning Forward",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          0.084,
+          0.365,
+          0.066
+        ],
+        "yaw_deg": 37.0,
+        "pitch_deg": 21.3,
+        "distance": 1.783,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          61.7,
+          4.1,
+          2.2
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          3.2,
+          4.7,
+          -0.8
+        ],
+        "spine1_deg": [
+          0.9,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          0.9,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -6.6,
+          11.2,
+          -7.8
+        ],
+        "head_deg": [
+          -33.4,
+          13.7,
+          -9.2
+        ]
+      },
+      "arm_l": {
+        "out_deg": -4.6,
+        "forward_deg": 91.7,
+        "twist_deg": -3.4,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 72.9,
+        "wrist_extend_deg": 64.6,
+        "wrist_side_deg": -6.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.1,
+        "clavicle_forward_deg": -0.2,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -19.7,
+        "forward_deg": 78.0,
+        "twist_deg": -30.5,
+        "elbow_deg": 9.9,
+        "forearm_twist_deg": 84.0,
+        "wrist_extend_deg": 57.7,
+        "wrist_side_deg": -2.5,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 3.5,
+        "clavicle_forward_deg": -1.2,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 124.5,
+        "hip_abduct_deg": -12.5,
+        "hip_twist_deg": 43.7,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": -35.0,
+        "ankle_yaw_deg": -19.9,
+        "ankle_roll_deg": 1.5,
+        "toe_deg": -30.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 109.5,
+        "hip_abduct_deg": 51.9,
+        "hip_twist_deg": -40.5,
+        "knee_deg": 135.5,
+        "ankle_pitch_deg": -35.0,
+        "ankle_yaw_deg": -6.3,
+        "ankle_roll_deg": -9.8,
+        "toe_deg": -30.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.0,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Toes_L",
+          "Shin_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_05",
+      "aliases": [
+        "5",
+        "05",
+        "prone_chin_prop",
+        "stomach_chin_hands"
+      ],
+      "name": "Prone Chin Propped On Hands",
+      "category": "prone",
+      "camera_hint": {
+        "target_local": [
+          -0.038,
+          0.284,
+          -0.116
+        ],
+        "yaw_deg": 62.8,
+        "pitch_deg": 8.0,
+        "distance": 1.896,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          85.6,
+          -2.4,
+          7.8
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -42.0,
+          29.5,
+          -55.0
+        ],
+        "spine1_deg": [
+          3.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -3.5,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          10.1,
+          1.9,
+          -4.7
+        ],
+        "head_deg": [
+          -28.5,
+          6.3,
+          -4.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": -24.9,
+        "forward_deg": 81.3,
+        "twist_deg": -37.5,
+        "elbow_deg": 130.6,
+        "forearm_twist_deg": -7.4,
+        "wrist_extend_deg": 22.2,
+        "wrist_side_deg": -1.3,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 1.5,
+        "clavicle_forward_deg": 2.0,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -26.7,
+        "forward_deg": 80.9,
+        "twist_deg": -31.5,
+        "elbow_deg": 140.4,
+        "forearm_twist_deg": -7.2,
+        "wrist_extend_deg": 23.2,
+        "wrist_side_deg": -0.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 2.7,
+        "clavicle_forward_deg": -0.1,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": -0.6,
+        "hip_abduct_deg": 10.1,
+        "hip_twist_deg": 18.2,
+        "knee_deg": 145.9,
+        "ankle_pitch_deg": 40.8,
+        "ankle_yaw_deg": -0.5,
+        "ankle_roll_deg": 0.0,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 0.9,
+        "hip_abduct_deg": 10.8,
+        "hip_twist_deg": 10.5,
+        "knee_deg": 143.5,
+        "ankle_pitch_deg": 56.9,
+        "ankle_yaw_deg": 0.3,
+        "ankle_roll_deg": 0.1,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.018,
+        "contacts": [
+          "Pelvis",
+          "LowerArm_L",
+          "LowerArm_R",
+          "Thigh_L",
+          "Shin_L",
+          "Thigh_R",
+          "Shin_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_06",
+      "aliases": [
+        "6",
+        "06",
+        "side_lying_elbow",
+        "lounge_right_elbow"
+      ],
+      "name": "Side Lying Propped On Elbow",
+      "category": "side_lying",
+      "camera_hint": {
+        "target_local": [
+          -0.024,
+          0.295,
+          0.098
+        ],
+        "yaw_deg": 47.3,
+        "pitch_deg": 8.0,
+        "distance": 1.635,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -7.3,
+          -23.1,
+          -88.4
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -40.8,
+          50.0,
+          55.0
+        ],
+        "spine1_deg": [
+          2.0,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -8.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -7.7,
+          -0.5,
+          1.7
+        ],
+        "head_deg": [
+          -9.8,
+          4.5,
+          8.3
+        ]
+      },
+      "arm_l": {
+        "out_deg": 48.9,
+        "forward_deg": -14.4,
+        "twist_deg": -13.3,
+        "elbow_deg": 4.6,
+        "forearm_twist_deg": 3.6,
+        "wrist_extend_deg": -9.4,
+        "wrist_side_deg": -1.2,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 5.4,
+        "clavicle_forward_deg": -0.4,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 29.7,
+        "forward_deg": 26.7,
+        "twist_deg": -72.8,
+        "elbow_deg": 93.4,
+        "forearm_twist_deg": 70.3,
+        "wrist_extend_deg": 2.6,
+        "wrist_side_deg": -0.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 14.9,
+        "clavicle_forward_deg": -2.8,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 62.2,
+        "hip_abduct_deg": -18.8,
+        "hip_twist_deg": -9.9,
+        "knee_deg": 65.8,
+        "ankle_pitch_deg": 16.2,
+        "ankle_yaw_deg": -7.4,
+        "ankle_roll_deg": -1.7,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 119.0,
+        "hip_abduct_deg": 9.4,
+        "hip_twist_deg": -7.9,
+        "knee_deg": 115.6,
+        "ankle_pitch_deg": 45.3,
+        "ankle_yaw_deg": 1.6,
+        "ankle_roll_deg": -0.5,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.014,
+        "contacts": [
+          "LowerArm_R",
+          "Hand_R",
+          "Thigh_R",
+          "Shin_R",
+          "Foot_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_07",
+      "aliases": [
+        "7",
+        "07",
+        "seated_one_knee_up",
+        "sit_lean_back_hand"
+      ],
+      "name": "Seated Leaning Back One Knee Up",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          -0.006,
+          0.355,
+          0.179
+        ],
+        "yaw_deg": -40.0,
+        "pitch_deg": 8.0,
+        "distance": 1.55,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -1.4,
+          16.9,
+          9.0
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -20.1,
+          -5.8,
+          -9.0
+        ],
+        "spine1_deg": [
+          -2.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -2.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          16.5,
+          -10.1,
+          -14.6
+        ],
+        "head_deg": [
+          9.4,
+          -19.7,
+          -8.7
+        ]
+      },
+      "arm_l": {
+        "out_deg": 17.0,
+        "forward_deg": -21.1,
+        "twist_deg": 28.1,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 18.7,
+        "wrist_extend_deg": 67.9,
+        "wrist_side_deg": -5.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -1.8,
+        "clavicle_forward_deg": 2.1,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -2.0,
+        "forward_deg": 28.0,
+        "twist_deg": -44.0,
+        "elbow_deg": 56.0,
+        "forearm_twist_deg": 62.0,
+        "wrist_extend_deg": -10.0,
+        "wrist_side_deg": -5.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 2.0,
+        "clavicle_forward_deg": 2.0,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 97.6,
+        "hip_abduct_deg": 42.2,
+        "hip_twist_deg": 70.0,
+        "knee_deg": 129.4,
+        "ankle_pitch_deg": -9.3,
+        "ankle_yaw_deg": -1.2,
+        "ankle_roll_deg": -1.5,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 127.8,
+        "hip_abduct_deg": -24.5,
+        "hip_twist_deg": -25.6,
+        "knee_deg": 125.7,
+        "ankle_pitch_deg": 4.1,
+        "ankle_yaw_deg": -7.8,
+        "ankle_roll_deg": -1.4,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.016,
+        "contacts": [
+          "Hand_L",
+          "Thigh_L",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_08",
+      "aliases": [
+        "8",
+        "08",
+        "all_fours_side_arch",
+        "cat_cow_arch"
+      ],
+      "name": "All Fours Deep Back Arch",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          -0.112,
+          0.383,
+          -0.008
+        ],
+        "yaw_deg": 109.3,
+        "pitch_deg": 9.8,
+        "distance": 1.836,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          101.5,
+          10.9,
+          19.6
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -26.1,
+          11.8,
+          9.7
+        ],
+        "spine1_deg": [
+          -2.8,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          1.8,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -12.2,
+          22.7,
+          -3.3
+        ],
+        "head_deg": [
+          1.0,
+          45.7,
+          -1.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": -2.7,
+        "forward_deg": 43.3,
+        "twist_deg": -18.7,
+        "elbow_deg": 30.5,
+        "forearm_twist_deg": 64.1,
+        "wrist_extend_deg": 85.0,
+        "wrist_side_deg": 2.8,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.4,
+        "clavicle_forward_deg": -3.2,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 6.4,
+        "forward_deg": 58.9,
+        "twist_deg": -11.8,
+        "elbow_deg": 22.9,
+        "forearm_twist_deg": 56.9,
+        "wrist_extend_deg": 75.9,
+        "wrist_side_deg": -2.5,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 1.7,
+        "clavicle_forward_deg": 0.2,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 119.1,
+        "hip_abduct_deg": 18.1,
+        "hip_twist_deg": 2.6,
+        "knee_deg": 111.3,
+        "ankle_pitch_deg": 60.5,
+        "ankle_yaw_deg": 0.0,
+        "ankle_roll_deg": 0.8,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 129.6,
+        "hip_abduct_deg": -4.4,
+        "hip_twist_deg": 16.4,
+        "knee_deg": 116.1,
+        "ankle_pitch_deg": 63.8,
+        "ankle_yaw_deg": -0.3,
+        "ankle_roll_deg": 0.6,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.001,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_09",
+      "aliases": [
+        "9",
+        "09",
+        "kneel_front_hands_center",
+        "w_sit_front"
+      ],
+      "name": "Front Kneel Hands Between Knees",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          0.029,
+          0.353,
+          0.089
+        ],
+        "yaw_deg": -0.3,
+        "pitch_deg": 15.4,
+        "distance": 1.55,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          44.7,
+          0.0,
+          0.0
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -65.0,
+          -0.3,
+          0.1
+        ],
+        "spine1_deg": [
+          -4.4,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -11.0,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          2.1,
+          0.0,
+          0.0
+        ],
+        "head_deg": [
+          17.9,
+          0.0,
+          0.0
+        ]
+      },
+      "arm_l": {
+        "out_deg": -12.2,
+        "forward_deg": -18.7,
+        "twist_deg": -8.8,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 72.3,
+        "wrist_extend_deg": 53.0,
+        "wrist_side_deg": -7.5,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -1.5,
+        "clavicle_forward_deg": -0.1,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -12.0,
+        "forward_deg": -18.6,
+        "twist_deg": -8.9,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 72.3,
+        "wrist_extend_deg": 53.5,
+        "wrist_side_deg": -7.5,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.6,
+        "clavicle_forward_deg": 0.8,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 121.5,
+        "hip_abduct_deg": 26.2,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 49.6,
+        "ankle_yaw_deg": 0.3,
+        "ankle_roll_deg": -0.6,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 121.5,
+        "hip_abduct_deg": 27.8,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 49.7,
+        "ankle_yaw_deg": 0.5,
+        "ankle_roll_deg": -0.5,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.001,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_10",
+      "aliases": [
+        "10",
+        "seated_elbow_on_knee",
+        "sit_casual_cross"
+      ],
+      "name": "Seated Elbow Resting On Raised Knee",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          0.108,
+          0.353,
+          0.124
+        ],
+        "yaw_deg": -40.7,
+        "pitch_deg": 9.4,
+        "distance": 1.864,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -25.0,
+          21.0,
+          -18.3
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          17.3,
+          -15.9,
+          22.9
+        ],
+        "spine1_deg": [
+          -0.6,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          0.1,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          7.5,
+          -12.4,
+          -13.5
+        ],
+        "head_deg": [
+          -2.5,
+          -16.0,
+          -7.8
+        ]
+      },
+      "arm_l": {
+        "out_deg": 30.5,
+        "forward_deg": -2.7,
+        "twist_deg": 21.9,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 24.1,
+        "wrist_extend_deg": 61.8,
+        "wrist_side_deg": -5.7,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -1.3,
+        "clavicle_forward_deg": 0.1,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 3.2,
+        "forward_deg": 53.1,
+        "twist_deg": -13.2,
+        "elbow_deg": 37.0,
+        "forearm_twist_deg": -80.4,
+        "wrist_extend_deg": 85.0,
+        "wrist_side_deg": -4.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -3.4,
+        "clavicle_forward_deg": -1.5,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 66.5,
+        "hip_abduct_deg": -24.3,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 50.5,
+        "ankle_yaw_deg": 0.5,
+        "ankle_roll_deg": -0.2,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 104.9,
+        "hip_abduct_deg": -3.6,
+        "hip_twist_deg": -8.0,
+        "knee_deg": 102.5,
+        "ankle_pitch_deg": 28.3,
+        "ankle_yaw_deg": -16.4,
+        "ankle_roll_deg": -3.3,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.024,
+        "contacts": [
+          "Hand_L",
+          "Thigh_L",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_11",
+      "aliases": [
+        "11",
+        "all_fours_low_chest",
+        "crawl_hips_high"
+      ],
+      "name": "All Fours Low Chest Hips High",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          0.063,
+          0.176,
+          0.179
+        ],
+        "yaw_deg": 38.5,
+        "pitch_deg": 27.0,
+        "distance": 1.697,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          75.0,
+          14.7,
+          -10.1
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -2.0,
+          31.6,
+          54.7
+        ],
+        "spine1_deg": [
+          8.7,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -6.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -16.7,
+          23.1,
+          1.6
+        ],
+        "head_deg": [
+          -10.7,
+          22.8,
+          -0.1
+        ]
+      },
+      "arm_l": {
+        "out_deg": 43.3,
+        "forward_deg": 141.9,
+        "twist_deg": -90.0,
+        "elbow_deg": 43.1,
+        "forearm_twist_deg": 20.5,
+        "wrist_extend_deg": 25.9,
+        "wrist_side_deg": -16.2,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 4.7,
+        "clavicle_forward_deg": 2.7,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -45.0,
+        "forward_deg": 98.3,
+        "twist_deg": 11.5,
+        "elbow_deg": 31.9,
+        "forearm_twist_deg": 90.0,
+        "wrist_extend_deg": 41.4,
+        "wrist_side_deg": 6.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 9.9,
+        "clavicle_forward_deg": 1.9,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 134.6,
+        "hip_abduct_deg": 2.5,
+        "hip_twist_deg": -56.4,
+        "knee_deg": 128.9,
+        "ankle_pitch_deg": 53.7,
+        "ankle_yaw_deg": 6.5,
+        "ankle_roll_deg": -7.4,
+        "toe_deg": -20.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 135.0,
+        "hip_abduct_deg": 7.3,
+        "hip_twist_deg": -58.7,
+        "knee_deg": 134.8,
+        "ankle_pitch_deg": 51.7,
+        "ankle_yaw_deg": 3.0,
+        "ankle_roll_deg": -9.2,
+        "toe_deg": -20.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.006,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Toes_L",
+          "Shin_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_12",
+      "aliases": [
+        "12",
+        "mermaid_hand_behind_head",
+        "side_sit_arm_up"
+      ],
+      "name": "Mermaid Sit One Hand Behind Head",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          -0.001,
+          0.35,
+          0.096
+        ],
+        "yaw_deg": -41.9,
+        "pitch_deg": 8.0,
+        "distance": 1.552,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          4.2,
+          7.6,
+          -10.7
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -17.5,
+          -15.8,
+          24.0
+        ],
+        "spine1_deg": [
+          -0.8,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -1.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -4.9,
+          -10.8,
+          -14.1
+        ],
+        "head_deg": [
+          11.9,
+          -8.0,
+          -7.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": 35.4,
+        "forward_deg": -13.5,
+        "twist_deg": 25.0,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 25.1,
+        "wrist_extend_deg": 59.3,
+        "wrist_side_deg": -3.7,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.7,
+        "clavicle_forward_deg": 1.6,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 33.9,
+        "forward_deg": 139.6,
+        "twist_deg": 27.4,
+        "elbow_deg": 117.3,
+        "forearm_twist_deg": -40.2,
+        "wrist_extend_deg": -60.0,
+        "wrist_side_deg": 2.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 4.8,
+        "clavicle_forward_deg": 1.4,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 114.5,
+        "hip_abduct_deg": 5.0,
+        "hip_twist_deg": -53.3,
+        "knee_deg": 148.1,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": 16.5,
+        "ankle_roll_deg": 2.2,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 94.9,
+        "hip_abduct_deg": 15.9,
+        "hip_twist_deg": 70.0,
+        "knee_deg": 138.5,
+        "ankle_pitch_deg": -35.0,
+        "ankle_yaw_deg": -7.6,
+        "ankle_roll_deg": -2.5,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.016,
+        "contacts": [
+          "Hand_L",
+          "Thigh_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_13",
+      "aliases": [
+        "13",
+        "prone_crossed_ankles",
+        "stomach_chin_crossed_legs"
+      ],
+      "name": "Prone Chin Prop Crossed Ankles",
+      "category": "prone",
+      "camera_hint": {
+        "target_local": [
+          -0.041,
+          0.173,
+          -0.138
+        ],
+        "yaw_deg": 44.6,
+        "pitch_deg": 9.8,
+        "distance": 1.677,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          78.2,
+          -10.1,
+          -7.6
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -26.7,
+          20.5,
+          -55.0
+        ],
+        "spine1_deg": [
+          1.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          0.8,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -2.8,
+          -4.0,
+          0.6
+        ],
+        "head_deg": [
+          -29.7,
+          0.7,
+          5.6
+        ]
+      },
+      "arm_l": {
+        "out_deg": -37.6,
+        "forward_deg": 83.7,
+        "twist_deg": -39.0,
+        "elbow_deg": 132.1,
+        "forearm_twist_deg": 1.1,
+        "wrist_extend_deg": 17.3,
+        "wrist_side_deg": 1.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.7,
+        "clavicle_forward_deg": -3.4,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -36.7,
+        "forward_deg": 87.6,
+        "twist_deg": -39.8,
+        "elbow_deg": 129.0,
+        "forearm_twist_deg": 0.2,
+        "wrist_extend_deg": 16.4,
+        "wrist_side_deg": -1.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.1,
+        "clavicle_forward_deg": -5.0,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": -8.6,
+        "hip_abduct_deg": 9.0,
+        "hip_twist_deg": 6.9,
+        "knee_deg": 128.1,
+        "ankle_pitch_deg": 32.9,
+        "ankle_yaw_deg": -5.1,
+        "ankle_roll_deg": -1.2,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": -10.0,
+        "hip_abduct_deg": 12.7,
+        "hip_twist_deg": 25.6,
+        "knee_deg": 128.0,
+        "ankle_pitch_deg": 61.9,
+        "ankle_yaw_deg": 3.4,
+        "ankle_roll_deg": 0.8,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.027,
+        "contacts": [
+          "Pelvis",
+          "LowerArm_L",
+          "LowerArm_R",
+          "Thigh_L",
+          "Shin_L",
+          "Thigh_R",
+          "Shin_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_14",
+      "aliases": [
+        "14",
+        "mermaid_sit_neat",
+        "side_sit_lap_hand"
+      ],
+      "name": "Mermaid Side Sit Neat",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          -0.03,
+          0.334,
+          0.118
+        ],
+        "yaw_deg": -44.0,
+        "pitch_deg": 8.0,
+        "distance": 1.554,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          8.7,
+          27.0,
+          -17.8
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -16.7,
+          -46.1,
+          23.8
+        ],
+        "spine1_deg": [
+          -4.0,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -0.1,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          6.7,
+          -11.5,
+          -3.4
+        ],
+        "head_deg": [
+          1.6,
+          -12.5,
+          -4.6
+        ]
+      },
+      "arm_l": {
+        "out_deg": 21.1,
+        "forward_deg": -20.3,
+        "twist_deg": 47.0,
+        "elbow_deg": 9.9,
+        "forearm_twist_deg": 49.9,
+        "wrist_extend_deg": 62.3,
+        "wrist_side_deg": -3.2,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.5,
+        "clavicle_forward_deg": -1.1,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -2.9,
+        "forward_deg": -2.7,
+        "twist_deg": -29.8,
+        "elbow_deg": 30.5,
+        "forearm_twist_deg": -8.6,
+        "wrist_extend_deg": 15.7,
+        "wrist_side_deg": -1.7,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -2.7,
+        "clavicle_forward_deg": 0.2,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 81.7,
+        "hip_abduct_deg": 33.5,
+        "hip_twist_deg": -52.8,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 56.6,
+        "ankle_yaw_deg": -7.3,
+        "ankle_roll_deg": -3.1,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 87.2,
+        "hip_abduct_deg": -23.3,
+        "hip_twist_deg": 56.5,
+        "knee_deg": 145.8,
+        "ankle_pitch_deg": 56.6,
+        "ankle_yaw_deg": -5.9,
+        "ankle_roll_deg": -2.0,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.015,
+        "contacts": [
+          "Hand_L",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Shin_R",
+          "Foot_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_15",
+      "aliases": [
+        "15",
+        "child_stretch",
+        "arms_extended_bow",
+        "puppy_stretch"
+      ],
+      "name": "Kneeling Arms Stretched Forward",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          -0.144,
+          0.082,
+          0.216
+        ],
+        "yaw_deg": 54.7,
+        "pitch_deg": 18.0,
+        "distance": 1.975,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          100.0,
+          -31.7,
+          11.4
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          5.4,
+          -21.3,
+          -47.5
+        ],
+        "spine1_deg": [
+          10.4,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -13.2,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -33.2,
+          -8.3,
+          -22.0
+        ],
+        "head_deg": [
+          -7.7,
+          19.9,
+          -8.0
+        ]
+      },
+      "arm_l": {
+        "out_deg": 40.2,
+        "forward_deg": 172.7,
+        "twist_deg": -4.2,
+        "elbow_deg": 18.8,
+        "forearm_twist_deg": 58.0,
+        "wrist_extend_deg": 0.5,
+        "wrist_side_deg": 2.3,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 3.2,
+        "clavicle_forward_deg": 1.0,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 44.6,
+        "forward_deg": 175.0,
+        "twist_deg": -9.8,
+        "elbow_deg": 16.0,
+        "forearm_twist_deg": 58.0,
+        "wrist_extend_deg": 0.0,
+        "wrist_side_deg": 3.3,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 5.7,
+        "clavicle_forward_deg": 1.9,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 133.1,
+        "hip_abduct_deg": 55.2,
+        "hip_twist_deg": 15.6,
+        "knee_deg": 148.1,
+        "ankle_pitch_deg": 62.4,
+        "ankle_yaw_deg": -3.9,
+        "ankle_roll_deg": -1.2,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 135.0,
+        "hip_abduct_deg": 60.4,
+        "hip_twist_deg": 16.3,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": -5.4,
+        "ankle_roll_deg": -1.9,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.002,
+        "contacts": [
+          "LowerArm_L",
+          "Hand_L",
+          "LowerArm_R",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_16",
+      "aliases": [
+        "16",
+        "kneel_crouch_forward",
+        "half_kneel_hands_down"
+      ],
+      "name": "Half Kneel Leaning Forward",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          0.038,
+          0.311,
+          0.035
+        ],
+        "yaw_deg": -41.4,
+        "pitch_deg": 10.6,
+        "distance": 1.597,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          23.4,
+          -2.6,
+          -15.2
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -8.0,
+          8.0,
+          17.3
+        ],
+        "spine1_deg": [
+          14.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -19.8,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          27.3,
+          -13.1,
+          -6.3
+        ],
+        "head_deg": [
+          -8.0,
+          -23.1,
+          1.3
+        ]
+      },
+      "arm_l": {
+        "out_deg": -6.8,
+        "forward_deg": 29.4,
+        "twist_deg": -25.7,
+        "elbow_deg": 13.4,
+        "forearm_twist_deg": 85.0,
+        "wrist_extend_deg": 39.0,
+        "wrist_side_deg": -4.8,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.3,
+        "clavicle_forward_deg": -0.2,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -12.5,
+        "forward_deg": 14.0,
+        "twist_deg": 15.9,
+        "elbow_deg": 23.6,
+        "forearm_twist_deg": 90.0,
+        "wrist_extend_deg": 60.5,
+        "wrist_side_deg": -0.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -9.6,
+        "clavicle_forward_deg": 0.0,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 107.8,
+        "hip_abduct_deg": 9.2,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": -3.9,
+        "ankle_roll_deg": -2.0,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 135.0,
+        "hip_abduct_deg": 32.7,
+        "hip_twist_deg": 49.4,
+        "knee_deg": 139.2,
+        "ankle_pitch_deg": 20.0,
+        "ankle_yaw_deg": -9.3,
+        "ankle_roll_deg": -3.4,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.012,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_17",
+      "aliases": [
+        "17",
+        "seated_rear_look_back",
+        "straddle_look_over_shoulder"
+      ],
+      "name": "Seated Rear Looking Over Shoulder",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          -0.096,
+          0.325,
+          0.201
+        ],
+        "yaw_deg": 135.3,
+        "pitch_deg": 16.2,
+        "distance": 1.722,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          51.6,
+          -23.6,
+          8.6
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -21.0,
+          39.1,
+          -30.3
+        ],
+        "spine1_deg": [
+          1.2,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -1.2,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -6.3,
+          45.0,
+          -2.1
+        ],
+        "head_deg": [
+          0.5,
+          60.0,
+          -4.3
+        ]
+      },
+      "arm_l": {
+        "out_deg": 15.0,
+        "forward_deg": 12.4,
+        "twist_deg": -10.0,
+        "elbow_deg": 21.4,
+        "forearm_twist_deg": 60.4,
+        "wrist_extend_deg": 72.7,
+        "wrist_side_deg": 0.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.4,
+        "clavicle_forward_deg": 0.2,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -14.1,
+        "forward_deg": 30.0,
+        "twist_deg": -15.1,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 88.2,
+        "wrist_extend_deg": 67.3,
+        "wrist_side_deg": -0.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -6.9,
+        "clavicle_forward_deg": 2.3,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 128.6,
+        "hip_abduct_deg": 17.0,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 65.0,
+        "ankle_yaw_deg": -2.0,
+        "ankle_roll_deg": -3.6,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 122.6,
+        "hip_abduct_deg": 16.3,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 141.2,
+        "ankle_pitch_deg": -6.3,
+        "ankle_yaw_deg": 7.3,
+        "ankle_roll_deg": 1.3,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.01,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_18",
+      "aliases": [
+        "18",
+        "supine_hands_behind_head",
+        "recline_knees_bent"
+      ],
+      "name": "Reclining Hands Behind Head Knees Up",
+      "category": "supine",
+      "camera_hint": {
+        "target_local": [
+          0.008,
+          0.195,
+          -0.007
+        ],
+        "yaw_deg": -49.1,
+        "pitch_deg": 8.0,
+        "distance": 1.764,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -50.4,
+          -3.5,
+          2.1
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -23.8,
+          -15.4,
+          29.1
+        ],
+        "spine1_deg": [
+          -6.8,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          2.2,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          38.0,
+          4.0,
+          -22.0
+        ],
+        "head_deg": [
+          14.9,
+          -43.9,
+          -15.1
+        ]
+      },
+      "arm_l": {
+        "out_deg": 114.0,
+        "forward_deg": 146.6,
+        "twist_deg": -6.0,
+        "elbow_deg": 91.1,
+        "forearm_twist_deg": 6.2,
+        "wrist_extend_deg": -60.0,
+        "wrist_side_deg": -0.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.4,
+        "clavicle_forward_deg": -5.4,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 53.8,
+        "forward_deg": 68.4,
+        "twist_deg": 37.3,
+        "elbow_deg": 139.9,
+        "forearm_twist_deg": 6.2,
+        "wrist_extend_deg": 3.1,
+        "wrist_side_deg": 6.2,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.4,
+        "clavicle_forward_deg": -2.9,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 85.1,
+        "hip_abduct_deg": 18.3,
+        "hip_twist_deg": 4.9,
+        "knee_deg": 130.9,
+        "ankle_pitch_deg": -2.9,
+        "ankle_yaw_deg": 7.3,
+        "ankle_roll_deg": 2.5,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 87.1,
+        "hip_abduct_deg": -14.4,
+        "hip_twist_deg": 5.4,
+        "knee_deg": 127.3,
+        "ankle_pitch_deg": 5.6,
+        "ankle_yaw_deg": -17.2,
+        "ankle_roll_deg": -3.2,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.003,
+        "contacts": [
+          "Thigh_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_19",
+      "aliases": [
+        "19",
+        "all_fours_elbows_rear",
+        "puppy_elbows_hips_high"
+      ],
+      "name": "All Fours On Elbows Hips High",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          -0.162,
+          0.242,
+          0.176
+        ],
+        "yaw_deg": 123.8,
+        "pitch_deg": 14.0,
+        "distance": 1.55,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          96.6,
+          4.7,
+          22.7
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          12.7,
+          -0.3,
+          -9.4
+        ],
+        "spine1_deg": [
+          10.6,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -6.8,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -3.9,
+          22.0,
+          -6.4
+        ],
+        "head_deg": [
+          -0.3,
+          23.0,
+          -3.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": 25.6,
+        "forward_deg": 114.4,
+        "twist_deg": 0.6,
+        "elbow_deg": 83.4,
+        "forearm_twist_deg": 77.0,
+        "wrist_extend_deg": 1.3,
+        "wrist_side_deg": -0.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.3,
+        "clavicle_forward_deg": 3.0,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 26.4,
+        "forward_deg": 114.6,
+        "twist_deg": 0.5,
+        "elbow_deg": 82.9,
+        "forearm_twist_deg": 76.6,
+        "wrist_extend_deg": 1.7,
+        "wrist_side_deg": -0.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.2,
+        "clavicle_forward_deg": 4.6,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 133.7,
+        "hip_abduct_deg": 8.1,
+        "hip_twist_deg": -18.4,
+        "knee_deg": 141.6,
+        "ankle_pitch_deg": -16.8,
+        "ankle_yaw_deg": 3.9,
+        "ankle_roll_deg": -5.4,
+        "toe_deg": -45.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 135.0,
+        "hip_abduct_deg": -1.7,
+        "hip_twist_deg": 20.2,
+        "knee_deg": 144.5,
+        "ankle_pitch_deg": -17.3,
+        "ankle_yaw_deg": -7.6,
+        "ankle_roll_deg": 1.6,
+        "toe_deg": -45.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.009,
+        "contacts": [
+          "LowerArm_L",
+          "Hand_L",
+          "LowerArm_R",
+          "Hand_R",
+          "Shin_L",
+          "Toes_L",
+          "Shin_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_20",
+      "aliases": [
+        "20",
+        "seated_hug_knees",
+        "knees_to_chest"
+      ],
+      "name": "Seated Hugging Knees",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          0.024,
+          0.31,
+          0.178
+        ],
+        "yaw_deg": -39.0,
+        "pitch_deg": 8.0,
+        "distance": 1.573,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -0.2,
+          3.9,
+          -0.2
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -14.8,
+          -26.2,
+          -5.1
+        ],
+        "spine1_deg": [
+          -3.5,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -2.1,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          4.8,
+          -2.6,
+          -0.6
+        ],
+        "head_deg": [
+          11.1,
+          -2.7,
+          -0.4
+        ]
+      },
+      "arm_l": {
+        "out_deg": -4.9,
+        "forward_deg": 31.7,
+        "twist_deg": -58.1,
+        "elbow_deg": 98.3,
+        "forearm_twist_deg": -1.6,
+        "wrist_extend_deg": -29.4,
+        "wrist_side_deg": 0.2,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.9,
+        "clavicle_forward_deg": 0.5,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 0.8,
+        "forward_deg": 48.9,
+        "twist_deg": -79.6,
+        "elbow_deg": 72.9,
+        "forearm_twist_deg": 0.0,
+        "wrist_extend_deg": 0.0,
+        "wrist_side_deg": 0.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 3.6,
+        "clavicle_forward_deg": 0.1,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 124.1,
+        "hip_abduct_deg": 11.4,
+        "hip_twist_deg": 35.8,
+        "knee_deg": 119.2,
+        "ankle_pitch_deg": 3.1,
+        "ankle_yaw_deg": 8.0,
+        "ankle_roll_deg": 2.4,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 131.7,
+        "hip_abduct_deg": -11.1,
+        "hip_twist_deg": -26.6,
+        "knee_deg": 116.9,
+        "ankle_pitch_deg": 20.0,
+        "ankle_yaw_deg": -9.4,
+        "ankle_roll_deg": -2.4,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.023,
+        "contacts": [
+          "Thigh_L",
+          "Foot_L",
+          "Toes_L",
+          "Thigh_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_21",
+      "aliases": [
+        "21",
+        "side_lying_head_on_hand",
+        "lazy_side_recline"
+      ],
+      "name": "Side Lying Head Propped On Hand",
+      "category": "side_lying",
+      "camera_hint": {
+        "target_local": [
+          -0.011,
+          0.197,
+          0.029
+        ],
+        "yaw_deg": 33.6,
+        "pitch_deg": 11.8,
+        "distance": 2.143,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          15.2,
+          -6.3,
+          -97.4
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -10.4,
+          20.2,
+          36.5
+        ],
+        "spine1_deg": [
+          0.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -3.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -6.9,
+          3.6,
+          16.6
+        ],
+        "head_deg": [
+          -13.2,
+          6.1,
+          7.1
+        ]
+      },
+      "arm_l": {
+        "out_deg": 15.9,
+        "forward_deg": 50.5,
+        "twist_deg": 23.1,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 22.6,
+        "wrist_extend_deg": 30.8,
+        "wrist_side_deg": -2.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 1.6,
+        "clavicle_forward_deg": 1.2,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 87.8,
+        "forward_deg": 101.3,
+        "twist_deg": 16.6,
+        "elbow_deg": 113.3,
+        "forearm_twist_deg": 27.6,
+        "wrist_extend_deg": 47.3,
+        "wrist_side_deg": 1.9,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 1.4,
+        "clavicle_forward_deg": -2.5,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 21.9,
+        "hip_abduct_deg": -21.2,
+        "hip_twist_deg": -3.0,
+        "knee_deg": 38.1,
+        "ankle_pitch_deg": 50.2,
+        "ankle_yaw_deg": 2.3,
+        "ankle_roll_deg": 0.5,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 82.7,
+        "hip_abduct_deg": -11.1,
+        "hip_twist_deg": -13.3,
+        "knee_deg": 109.6,
+        "ankle_pitch_deg": 40.0,
+        "ankle_yaw_deg": 0.0,
+        "ankle_roll_deg": 0.0,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.011,
+        "contacts": [
+          "Hand_L",
+          "LowerArm_R",
+          "Thigh_R",
+          "Shin_R",
+          "Foot_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_22",
+      "aliases": [
+        "22",
+        "kneel_lunge_rear",
+        "all_fours_one_leg_back"
+      ],
+      "name": "Kneeling Lunge One Leg Extended Back",
+      "category": "all_fours",
+      "camera_hint": {
+        "target_local": [
+          -0.113,
+          0.213,
+          0.151
+        ],
+        "yaw_deg": 120.6,
+        "pitch_deg": 19.9,
+        "distance": 1.613,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          85.1,
+          -2.5,
+          18.2
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -13.7,
+          1.7,
+          -7.1
+        ],
+        "spine1_deg": [
+          1.4,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          0.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -11.7,
+          32.0,
+          -0.4
+        ],
+        "head_deg": [
+          4.7,
+          52.8,
+          -0.8
+        ]
+      },
+      "arm_l": {
+        "out_deg": 19.3,
+        "forward_deg": 82.0,
+        "twist_deg": 21.4,
+        "elbow_deg": 0.1,
+        "forearm_twist_deg": 29.3,
+        "wrist_extend_deg": 71.4,
+        "wrist_side_deg": -3.6,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.3,
+        "clavicle_forward_deg": -0.5,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 14.6,
+        "forward_deg": 83.2,
+        "twist_deg": 23.4,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 27.4,
+        "wrist_extend_deg": 67.9,
+        "wrist_side_deg": -5.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -0.9,
+        "clavicle_forward_deg": -0.2,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 124.4,
+        "hip_abduct_deg": 4.4,
+        "hip_twist_deg": 15.3,
+        "knee_deg": 128.7,
+        "ankle_pitch_deg": 63.6,
+        "ankle_yaw_deg": -4.1,
+        "ankle_roll_deg": -0.4,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 123.9,
+        "hip_abduct_deg": 0.1,
+        "hip_twist_deg": 31.2,
+        "knee_deg": 139.6,
+        "ankle_pitch_deg": 18.0,
+        "ankle_yaw_deg": 12.6,
+        "ankle_roll_deg": 3.1,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": 0.0,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_23",
+      "aliases": [
+        "23",
+        "wide_straddle_kneel",
+        "frog_sit_hands_center"
+      ],
+      "name": "Wide Straddle Kneel Hands Center",
+      "category": "kneeling",
+      "camera_hint": {
+        "target_local": [
+          0.015,
+          0.298,
+          0.102
+        ],
+        "yaw_deg": 0.6,
+        "pitch_deg": 14.9,
+        "distance": 1.649,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          43.3,
+          -2.5,
+          -0.3
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -64.9,
+          -2.4,
+          2.8
+        ],
+        "spine1_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -8.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -5.0,
+          4.0,
+          12.6
+        ],
+        "head_deg": [
+          19.9,
+          1.4,
+          4.9
+        ]
+      },
+      "arm_l": {
+        "out_deg": -11.5,
+        "forward_deg": -13.6,
+        "twist_deg": -4.6,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 59.4,
+        "wrist_extend_deg": 63.7,
+        "wrist_side_deg": -7.7,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 2.1,
+        "clavicle_forward_deg": 1.8,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -13.1,
+        "forward_deg": -13.6,
+        "twist_deg": -4.8,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 59.5,
+        "wrist_extend_deg": 61.9,
+        "wrist_side_deg": -7.5,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 2.3,
+        "clavicle_forward_deg": 2.4,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 118.9,
+        "hip_abduct_deg": 45.8,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 44.2,
+        "ankle_yaw_deg": -1.1,
+        "ankle_roll_deg": -1.1,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 118.6,
+        "hip_abduct_deg": 48.9,
+        "hip_twist_deg": -60.0,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 44.2,
+        "ankle_yaw_deg": -1.1,
+        "ankle_roll_deg": -1.0,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.001,
+        "contacts": [
+          "Hand_L",
+          "Hand_R",
+          "Shin_L",
+          "Foot_L",
+          "Toes_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_24",
+      "aliases": [
+        "24",
+        "supine_legs_up",
+        "back_lying_legs_raised"
+      ],
+      "name": "Supine Lying Legs Raised In Air",
+      "category": "supine",
+      "camera_hint": {
+        "target_local": [
+          -0.02,
+          0.195,
+          -0.086
+        ],
+        "yaw_deg": 118.6,
+        "pitch_deg": 14.1,
+        "distance": 1.596,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          -108.1,
+          5.6,
+          12.4
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          52.8,
+          -10.2,
+          -36.6
+        ],
+        "spine1_deg": [
+          3.3,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -0.4,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          17.9,
+          45.0,
+          11.5
+        ],
+        "head_deg": [
+          -28.4,
+          60.0,
+          5.7
+        ]
+      },
+      "arm_l": {
+        "out_deg": 26.7,
+        "forward_deg": 9.2,
+        "twist_deg": -3.0,
+        "elbow_deg": 18.5,
+        "forearm_twist_deg": 66.9,
+        "wrist_extend_deg": 0.7,
+        "wrist_side_deg": 0.0,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.0,
+        "clavicle_forward_deg": 0.0,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": 88.6,
+        "forward_deg": -14.4,
+        "twist_deg": -35.0,
+        "elbow_deg": 49.7,
+        "forearm_twist_deg": 16.3,
+        "wrist_extend_deg": -2.7,
+        "wrist_side_deg": -7.1,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 0.6,
+        "clavicle_forward_deg": -0.1,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 72.0,
+        "hip_abduct_deg": 8.9,
+        "hip_twist_deg": -39.1,
+        "knee_deg": 140.4,
+        "ankle_pitch_deg": 57.2,
+        "ankle_yaw_deg": -0.1,
+        "ankle_roll_deg": -0.2,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 98.6,
+        "hip_abduct_deg": -8.4,
+        "hip_twist_deg": 25.2,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 58.4,
+        "ankle_yaw_deg": 1.2,
+        "ankle_roll_deg": 0.2,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.001,
+        "contacts": [
+          "Spine2",
+          "Chest",
+          "LowerArm_L",
+          "Hand_L",
+          "LowerArm_R",
+          "Hand_R",
+          "Thigh_L",
+          "Thigh_R"
+        ]
+      }
+    },
+    {
+      "id": "pose_25",
+      "aliases": [
+        "25",
+        "seated_lounge_hip_roll",
+        "side_lounge_hand_support"
+      ],
+      "name": "Seated Lounge Hand Supporting Back",
+      "category": "seated",
+      "camera_hint": {
+        "target_local": [
+          0.089,
+          0.295,
+          0.112
+        ],
+        "yaw_deg": 39.6,
+        "pitch_deg": 8.0,
+        "distance": 1.677,
+        "fov_deg": 35.0
+      },
+      "pelvis": {
+        "rot_deg": [
+          40.0,
+          1.7,
+          30.9
+        ],
+        "shift_m": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "spine": {
+        "total_rot_deg": [
+          -9.0,
+          50.0,
+          -28.5
+        ],
+        "spine1_deg": [
+          3.5,
+          0.0,
+          0.0
+        ],
+        "spine2_deg": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "chest_deg": [
+          -0.8,
+          0.0,
+          0.0
+        ]
+      },
+      "head": {
+        "neck_deg": [
+          -6.7,
+          5.9,
+          -8.4
+        ],
+        "head_deg": [
+          -3.7,
+          -1.5,
+          -11.2
+        ]
+      },
+      "arm_l": {
+        "out_deg": 23.5,
+        "forward_deg": 36.5,
+        "twist_deg": 6.8,
+        "elbow_deg": 0.0,
+        "forearm_twist_deg": 51.3,
+        "wrist_extend_deg": 63.2,
+        "wrist_side_deg": -9.9,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": 10.5,
+        "clavicle_forward_deg": 0.5,
+        "clavicle_auto": true
+      },
+      "arm_r": {
+        "out_deg": -17.4,
+        "forward_deg": -25.9,
+        "twist_deg": 0.8,
+        "elbow_deg": 7.6,
+        "forearm_twist_deg": -0.2,
+        "wrist_extend_deg": 1.6,
+        "wrist_side_deg": -0.4,
+        "wrist_roll_deg": 0.0,
+        "clavicle_lift_deg": -5.7,
+        "clavicle_forward_deg": -3.2,
+        "clavicle_auto": true
+      },
+      "leg_l": {
+        "hip_flex_deg": 108.3,
+        "hip_abduct_deg": -25.0,
+        "hip_twist_deg": 31.7,
+        "knee_deg": 150.0,
+        "ankle_pitch_deg": 59.8,
+        "ankle_yaw_deg": -2.9,
+        "ankle_roll_deg": -0.9,
+        "toe_deg": 0.0
+      },
+      "leg_r": {
+        "hip_flex_deg": 106.7,
+        "hip_abduct_deg": 19.6,
+        "hip_twist_deg": -40.3,
+        "knee_deg": 134.0,
+        "ankle_pitch_deg": 24.1,
+        "ankle_yaw_deg": 4.4,
+        "ankle_roll_deg": 0.2,
+        "toe_deg": 0.0
+      },
+      "ground": {
+        "auto_ground": true,
+        "y_offset_m": -0.002,
+        "contacts": [
+          "Hand_L",
+          "Shin_L",
+          "Foot_L",
+          "Shin_R",
+          "Foot_R",
+          "Toes_R"
+        ]
+      }
+    }
+  ]
+}

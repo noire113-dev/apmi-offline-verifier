@@ -24,6 +24,7 @@ _nvngx.dll
 *.zip
 *.7z
 
-# Ad-hoc scene specs (keep tracked examples/)
+# Ad-hoc scene specs (keep tracked examples/ and built-in pose catalog)
 *.json
 !examples/*.json
+!assets/poses/*.json
