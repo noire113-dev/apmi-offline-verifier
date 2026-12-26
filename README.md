@@ -1,4 +1,4 @@
-# apmi-offline-verifier v1.3
+# apmi-offline-verifier v1.4
 
 **Headless Hardware DirectX 11 Offline Shader Replay, 25 Semantic Pose Presets, SpringBone Physics, glTF 2.0 Motion Retargeting & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
 
@@ -8,7 +8,30 @@
 
 ## Overview
 
-`apmi-offline-verifier` is a single-binary, zero-GUI Rust tool that replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` character draw calls directly on your DirectX 11 GPU — **without launching the game**. Point it at a JSON scene spec containing your `FrameAnalysis` dump, modded vertex/index buffers, texture overrides, or 3DMigoto CB-patch compute shaders, and it renders an in-game-accurate PNG preview in ~1–2 seconds — in rest pose, any of **25 built-in rig-agnostic semantic pose presets**, or full multi-frame physics/animation sequences.
+`apmi-offline-verifier` is a single-binary, zero-GUI Rust tool that replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` character draw calls directly on your DirectX 11 GPU — **without launching the game**. Point it at a JSON scene spec containing your `FrameAnalysis` dump, modded vertex/index buffers, texture overrides, or 3DMigoto CB-patch compute shaders, and it renders an in-game-accurate PNG preview — in rest pose, any of **25 built-in rig-agnostic semantic pose presets**, or full multi-frame physics/animation sequences.
+
+## Faster Rendering in v1.4
+
+Existing scene JSON and CLI commands still work. The default path now resolves HDR and foreground coverage on the GPU when supported, reuses compatible render targets, and overlaps readback with lossless PNG encoding. This applies to a single sequence without any extra flags.
+
+```powershell
+# Render independent views that use the same, unchanged input files
+.\apmi-offline-verifier.exe --batch front.json side.json back.json
+
+# Save stage timings to a separate log
+.\apmi-offline-verifier.exe --profile sequence.json 2> timings.log
+
+# Use the previous PNG compression policy
+.\apmi-offline-verifier.exe --compact-png scene.json
+
+# Compare the CPU resolve path with a separate output path in the JSON
+.\apmi-offline-verifier.exe --cpu-resolve reference.json
+```
+
+- **Batch inputs** — Set a distinct output path for each scene. `--batch` shares immutable input buffers across scene files for one invocation. If a later scene consumes an earlier output or files change between scenes, use separate invocations.
+- **Output size** — The default fast PNG encoder can produce larger files. Both compression modes are lossless. Compare decoded RGBA values for pixel checks.
+- **Diagnostics** — `--profile` writes stage timings and `resolve=gpu` or `resolve=cpu` to stderr. The renderer falls back to CPU resolve if the required GPU precision or resources are unavailable. `--cpu-resolve` keeps DX11 rendering active.
+- **Errors** — If a later scene or simulation step fails, the renderer finishes earlier submitted frames in order. `RENDERED` and `POSE DONE` follow successful writes. The original error is preserved and the process exits with code 1.
 
 ## Key Features
 
@@ -134,9 +157,10 @@ You can also animate smoothly between `"rest"` (or another preset) and a target 
 ## Build & Test
 
 **Requirements**: Windows x86_64, DirectX 11 GPU, Rust toolchain (`x86_64-pc-windows-msvc`).
+The build uses the Windows FXC runtime (`d3dcompiler_47.dll`) to compile built-in HLSL. Custom HLSL remains a runtime input. The output queue integration tests require a DX11 device that supports GPU resolve.
 
 ```powershell
-# Run all unit tests
+# Run the unit and output queue integration tests
 cargo test
 
 # Build optimized release binary
@@ -155,6 +179,10 @@ Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]
 
 Options:
   --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>
+  --batch                           Reuse fixed inputs across independent scenes
+  --profile                         Print stage timings and resolve path to stderr
+  --compact-png                     Use the previous lossless PNG compression settings
+  --cpu-resolve                     Use the CPU reference path for AA resolve
   --bloom <auto|off|FLOAT>          (default: auto = 1.0x)
   --shader-dir <path>               (default: <exe_dir>\shaders or .\shaders)
   --shader-cache-dir <path>         (optional fallback ShaderCache for *_regex.bin)
@@ -237,7 +265,7 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a static te
 
 ---
 
-## Poses, Sequences, Built-In Motions & Custom Rig Templates (v1.3)
+## Poses, Sequences, Built-In Motions & Custom Rig Templates
 
 - **AI Agent Full Schema Reference**: [`AGENTS.md`](AGENTS.md)
 - **Built-In / Bundled Poses & Motions (ready out-of-the-box, no downloads required)**:

@@ -1,0 +1,11 @@
+{
+  "width": 96,
+  "height": 64,
+  "aa": "ssaa4x",
+  "tonemap": "ingame",
+  "lighting": {
+    "preset": "day"
+  },
+  "draws": [],
+  "output_png": "out/first.png"
+}

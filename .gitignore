@@ -28,3 +28,5 @@ _nvngx.dll
 *.json
 !examples/*.json
 !assets/poses/*.json
+# Read-only synthetic CLI fixtures shared by the asset lookup tests
+!tests/fixtures/덤프/*.json

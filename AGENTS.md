@@ -1,4 +1,4 @@
-# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.3)
+# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.4)
 
 > **Purpose**: Everything an AI coding/modding agent with **zero prior context** needs to run static DX11 visual QA, apply any of the **25 built-in semantic pose presets**, build custom `RigSpec` files for **any** character/hair/skirt/ribbon, drive CC0 glTF 2.0 animations, run hierarchical CPU `SpringBone` + GPU custom physics CS sequences, and inspect results — **without reading the Rust source code**.
 
@@ -41,8 +41,17 @@ You do **NOT** need to search for or download external poses or animations to te
 ---
 
 ## 2. Build, Test & CLI Reference
+
+### v1.4 performance and output behavior
+
+- Build on Windows with MSVC and the FXC runtime. `compile_shaders.rs` compiles the built-in sources from `src/hlsl`. Custom input shaders still compile at runtime.
+- `src/resolve.rs` performs GPU resolve and foreground statistics with a CPU fallback. `src/targets.rs` and `src/post.rs` reuse compatible resources. `src/assets.rs` scopes input reuse, and `src/output.rs` manages the readback queue, parallel lossless encoding and ordered writes.
+- Existing JSON needs no migration. A single sequence already pipelines its frames. Use `--batch` only for independent jobs whose inputs stay fixed. Give each job unique outputs. Start separate processes if files change or one job generates the next job's input.
+- Keep the queue owned by the batch through submission. Drain submitted work on errors and preserve the original failure. A successful write must precede `RENDERED` and `POSE DONE`. Drain before `SEQUENCE DONE`. The regression command is `cargo test --release --locked --test pending_output -- --test-threads=1`. Keep the read-only JSON fixtures in `tests/fixtures/덤프`.
+- For profiling, inspect stderr for the resolve path and stage timings. Compare decoded pixels and CSV/APMR contents. Independent GPU runs may differ slightly. The default PNG settings favor speed and may increase file size.
+
 ```powershell
-# Run all unit tests (offline-safe)
+# Run the unit and CLI integration tests
 cargo test
 
 # Build optimized release binary -> target\release\apmi-offline-verifier.exe
@@ -58,6 +67,12 @@ cargo build --release
 # Batch static preview (reuses DX11 device, shader/texture caches, and DLSS handle)
 .\apmi-offline-verifier.exe --aa ssaa4x --shader-dir .\shaders shot1.json shot2.json
 
+# Independent jobs with fixed input files, fast mode and timings
+.\apmi-offline-verifier.exe --batch --profile shot1.json shot2.json
+
+# Reference resolve and previous lossless compression policy
+.\apmi-offline-verifier.exe --cpu-resolve --compact-png reference.json
+
 # Dynamic physics + glTF jump sequence
 .\apmi-offline-verifier.exe --aa ssaa2x --shader-dir .\shaders examples\sequence_jump.example.json
 
@@ -70,6 +85,10 @@ cargo build --release
 | CLI Flag | Values | Default / Purpose |
 | --- | --- | --- |
 | `--aa` | `none \| ssaa2x \| ssaa4x \| taa \| dlaa \| dlss-quality \| dlss-balanced \| dlss-perf \| dlss-ultra-perf` | `ssaa4x` for pixel-accurate QA; `ssaa2x` for fast sequences; `dlaa` (`Preset K`) for DLSS 4 preview |
+| `--batch` | *(flag)* | Reuse fixed inputs across independent scenes |
+| `--profile` | *(flag)* | Print stage timings and resolve path to stderr |
+| `--compact-png` | *(flag)* | Use the previous lossless PNG compression settings |
+| `--cpu-resolve` | *(flag)* | Use the CPU reference path for AA resolve |
 | `--bloom` | `auto \| off \| FLOAT` | `auto` (`1.0x`) |
 | `--shader-dir` | `<dir>` | `<exe_dir>\shaders` or `.\shaders` (user-extracted `*-vs.bin`/`*-ps.bin`) |
 | `--shader-cache-dir` | `<dir>` | Optional fallback `ShaderCache` for `*_regex.bin` |

@@ -1,0 +1,18 @@
+{
+  "width": 96,
+  "height": 64,
+  "aa": "ssaa4x",
+  "tonemap": "ingame",
+  "lighting": {
+    "preset": "day"
+  },
+  "draws": [],
+  "output_png": "  ",
+  "pose": {
+    "rig": {
+      "preset": "example_humanoid"
+    },
+    "preset": "pose_01",
+    "warmup_frames": 0
+  }
+}

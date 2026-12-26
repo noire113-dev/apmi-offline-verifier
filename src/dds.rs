@@ -5,15 +5,15 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 #[derive(Debug)]
 #[allow(dead_code)]
-pub struct DdsMip {
+pub struct DdsMip<'a> {
     pub width: u32,
     pub height: u32,
     pub row_pitch: u32,
-    pub data: Vec<u8>,
+    pub data: &'a [u8],
 }
 
 #[derive(Debug)]
-pub struct DdsImage {
+pub struct DdsImage<'a> {
     pub width: u32,
     pub height: u32,
     /// Texture resource creation format (may be `*_TYPELESS` for depth/typeless DDS).
@@ -27,7 +27,7 @@ pub struct DdsImage {
     /// True for cubemaps / cubemap arrays (`slice_count = array_size * 6`).
     pub is_cube: bool,
     /// Subresources in D3D11 slice-major order: `slice * mip_count + mip`.
-    pub mips: Vec<DdsMip>,
+    pub mips: Vec<DdsMip<'a>>,
 }
 
 fn u32_le(b: &[u8], off: usize) -> u32 {
@@ -255,12 +255,11 @@ pub fn format_block_and_pitch(fmt: DXGI_FORMAT, width: u32, height: u32) -> Resu
     Ok((row, slice))
 }
 
-pub fn load_dds(path: &Path) -> Result<DdsImage> {
-    let bytes = fs::read(path).with_context(|| format!("read DDS {}", path.display()))?;
-    parse_dds_bytes(&bytes, path)
+pub fn read_dds(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).with_context(|| format!("read DDS {}", path.display()))
 }
 
-pub fn parse_dds_bytes(bytes: &[u8], path: &Path) -> Result<DdsImage> {
+pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>> {
     if bytes.len() < 128 || &bytes[0..4] != b"DDS " {
         bail!("Not a DDS file: {}", path.display());
     }
@@ -530,7 +529,7 @@ pub fn parse_dds_bytes(bytes: &[u8], path: &Path) -> Result<DdsImage> {
                 width: w,
                 height: h,
                 row_pitch,
-                data: bytes[off..off + sp].to_vec(),
+                data: &bytes[off..off + sp],
             });
             off += sp;
         }

@@ -10,6 +10,7 @@
 
 use crate::dlss::{DlssPreset, NgxDlssContext};
 use crate::dx11::Dx11Renderer;
+use crate::FrameOutput;
 use crate::motion::{build_motion_frames, MotionFrame, MotionSpec, RecordedClip, RootPose};
 use crate::pose::{PoseCatalog, PoseSolver};
 use crate::rig::{NativeBoneMode, RigSpec};
@@ -18,7 +19,7 @@ use crate::springbone::SpringBoneSolver;
 use crate::xmath::{Mat4, Vec3};
 use crate::{
     apply_head_basis_to_cb0, patch_cb0_camera, render_prepared_frame_to_png, AaMode, CliOverrides,
-    LightingPreset, PreparedDraw, SceneSpec, ShadowCmp, ShadowMode, TonemapMode,
+    PreparedDraw, SceneSpec, TonemapMode,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -238,10 +239,7 @@ pub fn render_single_pose(
     render_h: u32,
     aa_mode: AaMode,
     tonemap_mode: TonemapMode,
-    lighting_preset: Option<LightingPreset>,
-    shadow_mode: ShadowMode,
-    shadow_cmp: ShadowCmp,
-    bloom_scale: f32,
+    output: &mut FrameOutput,
     dlss_preset: DlssPreset,
     dlss_auto_exposure: bool,
     dlss_jitter_sign: f32,
@@ -419,6 +417,13 @@ pub fn render_single_pose(
             fs::create_dir_all(parent)?;
         }
     }
+    // A batched pose completes only when its PNG has been written.
+    output.pose_done = Some(format!(
+        "POSE DONE: preset={} ({}) out={}",
+        pose_def.id,
+        pose_def.name,
+        output_png.display()
+    ));
     render_prepared_frame_to_png(
         dx,
         dlss_ctx,
@@ -430,10 +435,7 @@ pub fn render_single_pose(
         render_h,
         aa_mode,
         tonemap_mode,
-        lighting_preset,
-        shadow_mode,
-        shadow_cmp,
-        bloom_scale,
+        output,
         dlss_preset,
         dlss_auto_exposure,
         dlss_jitter_sign,
@@ -449,12 +451,6 @@ pub fn render_single_pose(
         max_ps_srvs,
         max_vs_srvs,
     )?;
-    println!(
-        "POSE DONE: preset={} ({}) out={}",
-        pose_def.id,
-        pose_def.name,
-        output_png.display()
-    );
     Ok(())
 }
 
@@ -471,10 +467,7 @@ pub fn render_sequence(
     render_h: u32,
     aa_mode: AaMode,
     tonemap_mode: TonemapMode,
-    lighting_preset: Option<LightingPreset>,
-    shadow_mode: ShadowMode,
-    shadow_cmp: ShadowCmp,
-    bloom_scale: f32,
+    output: &mut FrameOutput,
     dlss_preset: DlssPreset,
     dlss_auto_exposure: bool,
     dlss_jitter_sign: f32,
@@ -751,10 +744,7 @@ pub fn render_sequence(
             render_h,
             aa_mode,
             tonemap_mode,
-            lighting_preset,
-            shadow_mode,
-            shadow_cmp,
-            bloom_scale,
+            output,
             dlss_preset,
             dlss_auto_exposure,
             dlss_jitter_sign,
@@ -773,6 +763,7 @@ pub fn render_sequence(
         rendered_count += 1;
     }
 
+    output.queue.finish(dx, output.resolver.as_deref())?;
     if let Some(mut w) = csv_writer {
         w.flush()?;
     }

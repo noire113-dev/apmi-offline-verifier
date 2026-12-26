@@ -1,4 +1,4 @@
-# apmi-offline-verifier v1.3
+# apmi-offline-verifier v1.4
 
 **Unity DX11 / APMI (3DMigoto) FrameAnalysis 덤프용 헤드리스 하드웨어 DirectX 11 오프라인 셰이더 리플레이 · 범용 시맨틱 포즈 프리셋 25종 · SpringBone 계층 물리 · glTF 2.0 모션 리타게팅 검증 도구**
 
@@ -8,7 +8,30 @@
 
 ## 개요
 
-`apmi-offline-verifier`는 **게임을 실행하지 않고도** Unity DX11 / APMI (3DMigoto) `FrameAnalysis` 덤프의 캐릭터 드로우 콜을 실제 DirectX 11 GPU 위에서 그대로 오프라인 재생해 PNG 프리뷰를 렌더링하는 초경량 Rust CLI 도구입니다. JSON 씬 명세에 `FrameAnalysis` 덤프 경로, 수정한 버텍스/인덱스 버퍼, 텍스처 오버라이드, 3DMigoto CB 패치 컴퓨트 셰이더를 지정하면 1~2초 만에 기본 자세, **25종 내장 범용 포즈 프리셋**, 또는 멀티 프레임 물리·애니메이션 시퀀스를 인게임과 동일한 셰이더 품질로 확인할 수 있습니다.
+`apmi-offline-verifier`는 **게임을 실행하지 않고도** Unity DX11 / APMI (3DMigoto) `FrameAnalysis` 덤프의 캐릭터 드로우 콜을 실제 DirectX 11 GPU 위에서 그대로 오프라인 재생해 PNG 프리뷰를 렌더링하는 초경량 Rust CLI 도구입니다. JSON 씬 명세에 `FrameAnalysis` 덤프 경로, 수정한 버텍스/인덱스 버퍼, 텍스처 오버라이드, 3DMigoto CB 패치 컴퓨트 셰이더를 지정하면 기본 자세, **25종 내장 범용 포즈 프리셋**, 또는 멀티 프레임 물리·애니메이션 시퀀스를 인게임과 동일한 셰이더 품질로 확인할 수 있습니다.
+
+## v1.4 렌더링 최적화와 사용법
+
+기존 JSON과 실행 명령을 그대로 사용할 수 있습니다. 지원되는 GPU에서 HDR 축소와 전경 판정을 처리하고, 같은 조건의 렌더 타깃을 재사용합니다. GPU에서 프레임을 읽는 동안 이전 프레임을 무손실 PNG로 압축합니다. 시퀀스 한 개를 실행할 때도 이 최적화가 기본으로 적용됩니다.
+
+```powershell
+# 입력 파일이 같은 독립적인 장면을 한 번에 렌더링
+.\apmi-offline-verifier.exe --batch front.json side.json back.json
+
+# 단계별 실행 시간을 별도 로그로 저장
+.\apmi-offline-verifier.exe --profile sequence.json 2> timings.log
+
+# 기존 PNG 압축 방식 사용
+.\apmi-offline-verifier.exe --compact-png scene.json
+
+# 출력 경로를 따로 지정한 JSON으로 CPU 축소 결과 비교
+.\apmi-offline-verifier.exe --cpu-resolve reference.json
+```
+
+- **일괄 처리** — 장면마다 출력 경로를 다르게 지정합니다. `--batch`는 한 번 실행하는 동안 읽어 둔 입력 버퍼를 장면 간에 공유합니다. 앞 장면의 출력을 다음 장면의 입력으로 쓰거나 중간에 파일을 교체할 경우 각 장면을 별도로 실행합니다.
+- **파일 크기** — 기본 고속 압축은 PNG 용량이 더 커질 수 있습니다. 두 압축 방식 모두 무손실입니다. 화질은 PNG를 디코딩한 RGBA 값으로 비교합니다.
+- **진단** — `--profile`은 단계별 시간과 `resolve=gpu` 또는 `resolve=cpu`를 표준 오류에 기록합니다. GPU의 연산 정밀도가 부족하거나 필요한 자원을 만들 수 없으면 CPU 축소 경로를 사용합니다. `--cpu-resolve`를 켜도 DX11 렌더링은 GPU에서 실행됩니다.
+- **오류 처리** — 뒤 장면이나 물리 계산에서 오류가 발생하면 먼저 제출한 프레임을 순서대로 저장합니다. `RENDERED`와 `POSE DONE`은 저장 성공 후에만 표시하며 원래 오류와 종료 코드 1을 유지합니다.
 
 ## 주요 기능
 
@@ -134,9 +157,10 @@
 ## 빌드 및 테스트
 
 **요구 사양**: Windows x86_64, DirectX 11 GPU, Rust 툴체인(`x86_64-pc-windows-msvc`).
+빌드할 때 Windows FXC 런타임(`d3dcompiler_47.dll`)으로 내장 HLSL을 컴파일합니다. 사용자 지정 HLSL은 실행 시 읽습니다. 출력 대기열 통합 테스트에는 GPU 축소 경로가 지원되는 DX11 장치가 필요합니다.
 
 ```powershell
-# 유닛 테스트 실행
+# 단위 테스트와 출력 대기열 통합 테스트 실행
 cargo test
 
 # 릴리즈 바이너리 빌드
@@ -155,6 +179,10 @@ Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]
 
 Options:
   --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>
+  --batch                           독립 장면 사이에서 고정된 입력 재사용
+  --profile                         단계별 시간과 처리 경로를 표준 오류에 출력
+  --compact-png                     기존 무손실 PNG 압축 방식 사용
+  --cpu-resolve                     AA 축소·누적에 CPU 비교 경로 사용
   --bloom <auto|off|FLOAT>          (기본값: auto = 1.0x)
   --shader-dir <path>               (기본값: <exe_dir>\shaders 또는 .\shaders)
   --shader-cache-dir <path>         (*_regex.bin 보조 ShaderCache 폴더)
@@ -237,7 +265,7 @@ Options:
 
 ---
 
-## 포즈 · 시퀀스 · 내장 모션 · 커스텀 리그 템플릿 (v1.3)
+## 포즈 · 시퀀스 · 내장 모션 · 커스텀 리그 템플릿
 
 - **AI 에이전트용 전체 JSON 스키마 가이드**: [`AGENTS.md`](AGENTS.md)
 - **기본 내장·동봉 포즈 및 모션 (별도 다운로드 없이 즉시 사용 가능)**:

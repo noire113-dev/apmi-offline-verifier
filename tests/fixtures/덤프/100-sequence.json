@@ -1,0 +1,24 @@
+{
+  "width": 96,
+  "height": 64,
+  "aa": "ssaa4x",
+  "tonemap": "ingame",
+  "lighting": { "preset": "day" },
+  "draws": [],
+  "sequence": {
+    "rig": { "name": "single", "canonical_bone_count": 1 },
+    "motion": {
+      "type": "key_pose",
+      "fps": 4,
+      "frames": [
+        { "time_sec": 0.0, "root_pos": [0, 0, 0], "facing_yaw_deg": 0 },
+        { "time_sec": 0.25, "root_pos": [0, 0, 0], "facing_yaw_deg": 0 },
+        { "time_sec": 0.5, "root_pos": [0, 0, 0], "facing_yaw_deg": 0, "palette_path": "third.buf" }
+      ]
+    },
+    "warmup_frames": 0,
+    "output_dir": "out",
+    "frame_pattern": "f_{:04}.png",
+    "metrics_csv": "out/metrics.csv"
+  }
+}

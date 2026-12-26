@@ -29,17 +29,22 @@
 //!      Stencil Passes (`blend: "alpha" | "premul"`, `stencil_*`)**.
 //! ============================================================================
 
+mod assets;
 mod dds;
 mod dlss;
 mod dx11;
 mod gltf_motion;
 mod motion;
+mod output;
 mod pose;
+mod post;
+mod resolve;
 mod rig;
 mod sequence;
 mod shex;
 mod skinning;
 mod springbone;
+mod targets;
 mod xmath;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -50,7 +55,7 @@ use shex::PsReflection;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, BufWriter};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use windows::core::PCSTR;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -366,6 +371,10 @@ pub(crate) struct CliOverrides {
     pub(crate) pose_rig: Option<String>,
     pub(crate) pose_camera: bool,
     pub(crate) list_poses: bool,
+    batch: bool,
+    cpu_resolve: bool,
+    compact_png: bool,
+    profile: bool,
     scenes: Vec<String>,
 }
 
@@ -375,6 +384,10 @@ fn parse_cli() -> Result<CliOverrides> {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--batch" => ov.batch = true,
+            "--cpu-resolve" => ov.cpu_resolve = true,
+            "--compact-png" => ov.compact_png = true,
+            "--profile" => ov.profile = true,
             "--aa" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| anyhow!("--aa requires a value"))?;
@@ -503,6 +516,10 @@ fn parse_cli() -> Result<CliOverrides> {
                     "Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]\n\
                      Options:\n\
                        --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>\n\
+                       --batch                          Independent jobs with fixed inputs (one invocation)\n\
+                       --cpu-resolve                    Use the original CPU resolve for comparison\n\
+                       --compact-png                    Use the original balanced lossless PNG encoding\n\
+                       --profile                        Print stage timings to stderr\n\
                        --bloom <auto|off|FLOAT>         (default: auto = 1.0x)\n\
                        --shader-dir <path>              (default: <exe_dir>\\shaders or .\\shaders)\n\
                        --shader-cache-dir <path>        (optional fallback ShaderCache for *_regex.bin)\n\
@@ -1092,13 +1109,12 @@ fn discover_draw(dump_dir: &Path, draw_id: &str) -> Result<DiscoveredDraw> {
     let mut vs_tex: HashMap<u32, PathBuf> = HashMap::new();
     let mut ps_tex: HashMap<u32, PathBuf> = HashMap::new();
 
-    for entry in fs::read_dir(dump_dir).with_context(|| format!("read_dir {}", dump_dir.display()))? {
-        let entry = entry?;
-        let fname = entry.file_name().to_string_lossy().into_owned();
+    for name in assets::draw_names(dump_dir, draw_id)? {
+        let fname = name.to_string_lossy();
         if !fname.starts_with(&prefix) {
             continue;
         }
-        let path = entry.path();
+        let path = dump_dir.join(&name);
         if vs_hash.is_empty() {
             if let Some(h) = extract_tag(&fname, "-vs=") {
                 vs_hash = h;
@@ -1206,11 +1222,13 @@ fn read_f32_vec(bytes: &[u8]) -> Vec<f32> {
 }
 
 fn write_f32_vec(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &f in v {
-        out.extend_from_slice(&f.to_le_bytes());
+    // All supported Windows targets are little-endian. No alignment is required for bytes.
+    #[cfg(target_endian = "little")]
+    unsafe {
+        std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)).to_vec()
     }
-    out
+    #[cfg(target_endian = "big")]
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -1834,17 +1852,23 @@ fn apply_cb0_jitter(
     render_h: u32,
     zero_base_jitter: bool,
 ) -> Vec<u8> {
-    if jx_px == 0.0 && jy_px == 0.0 && !zero_base_jitter {
-        return base_cb0.to_vec();
+    // Only two floats change. Preserve the old chunks_exact truncation on malformed CBs.
+    let mut bytes = base_cb0.to_vec();
+    if jx_px != 0.0 || jy_px != 0.0 || zero_base_jitter {
+        bytes.truncate(bytes.len() / 4 * 4);
+        const AT: usize = 50 * 16;
+        if bytes.len() >= AT + 8 {
+            for (offset, delta) in [(AT, -2.0 * jx_px / render_w as f32),
+                                    (AT + 4, 2.0 * jy_px / render_h as f32)] {
+                let dst = &mut bytes[offset..offset + 4];
+                let base = if zero_base_jitter { 0.0 } else {
+                    f32::from_le_bytes(dst[..].try_into().unwrap())
+                };
+                dst.copy_from_slice(&(base + delta).to_le_bytes());
+            }
+        }
     }
-    let mut cb0 = read_f32_vec(base_cb0);
-    if cb0.len() > 50 * 4 + 1 {
-        let base_x = if zero_base_jitter { 0.0 } else { cb0[50 * 4] };
-        let base_y = if zero_base_jitter { 0.0 } else { cb0[50 * 4 + 1] };
-        cb0[50 * 4] = base_x - (2.0 * jx_px / (render_w as f32));
-        cb0[50 * 4 + 1] = base_y + (2.0 * jy_px / (render_h as f32));
-    }
-    write_f32_vec(&cb0)
+    bytes
 }
 
 #[inline]
@@ -2009,7 +2033,13 @@ fn discover_post_from_dump(
     let mut lb_curves: HashMap<u32, PathBuf> = HashMap::new();
 
     for entry in entries.flatten() {
-        let fname = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
+        let fname = name.to_string_lossy();
+        if !["ps=7f19853fb5bc57e6", "ps=e421195205c41396", "ps=3561ff0f01d8a2e5", "ps=cff43f667436dbf6"]
+            .iter().any(|tag| fname.contains(tag)) {
+            continue;
+        }
+        let fname = fname.into_owned();
         let path = entry.path();
         let ext = path
             .extension()
@@ -2228,6 +2258,56 @@ fn tonemap_rgb(r: f32, g: f32, b: f32, mode: TonemapMode) -> [u8; 3] {
     ]
 }
 
+// Keep the CPU transfer functions (including powf) intact. Split full
+// scanlines between threads and reuse results for adjacent equal colors.
+fn tonemap_rows(
+    hdr: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    flip: bool,
+    exposure: f32,
+    mode: TonemapMode,
+) -> Vec<u8> {
+    let mut bytes = vec![0; w * h * 4];
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(12)
+        .min((w * h).div_ceil(128 * 1024))
+        .max(1);
+    let chunk_h = h.div_ceil(workers);
+    let rows = |part: usize, chunk: &mut [u8]| {
+        for (local_y, out) in chunk.chunks_exact_mut(w * 4).enumerate() {
+            let y = part * chunk_h + local_y;
+            let start = (if flip { h - 1 - y } else { y }) * w;
+            let mut last = [f32::NAN; 3];
+            let mut pixel = [0u8; 4];
+            for (c, dst) in hdr[start..start + w]
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let rgb = [c[0], c[1], c[2]];
+                if rgb != last {
+                    let [r, g, b] = rgb.map(|v| sanitize_hdr(v * exposure));
+                    let [r, g, b] = tonemap_rgb(r, g, b, mode);
+                    pixel = [r, g, b, 255];
+                    last = rgb;
+                }
+                *dst = pixel;
+            }
+        }
+    };
+    if workers == 1 {
+        rows(0, &mut bytes);
+    } else {
+        std::thread::scope(|scope| {
+            for (i, chunk) in bytes.chunks_mut(chunk_h * w * 4).enumerate() {
+                scope.spawn(move || rows(i, chunk));
+            }
+        });
+    }
+    bytes
+}
+
 fn tonemap_channel(v: f32, mode: TonemapMode) -> u8 {
     let x = sanitize_hdr(v);
     let mapped = match mode {
@@ -2244,20 +2324,6 @@ fn tonemap_channel(v: f32, mode: TonemapMode) -> u8 {
     };
     let srgb = linear_to_srgb_f32(mapped);
     (srgb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-}
-
-fn save_png(path: &Path, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let file = File::create(path)?;
-    let w_buf = BufWriter::new(file);
-    let mut enc = png::Encoder::new(w_buf, w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let mut writer = enc.write_header()?;
-    writer.write_image_data(rgba)?;
-    Ok(())
 }
 
 pub(crate) fn apply_head_basis_to_cb0(cb0_bytes: &mut Vec<u8>, head_fwd: [f32; 3], head_right: [f32; 3]) {
@@ -2421,6 +2487,7 @@ fn resolve_ps_cb_target_slot(
 #[allow(clippy::too_many_arguments)]
 fn prepare_draws(
     dx: &mut Dx11Renderer,
+    batch: &mut Batch,
     scene: &SceneSpec,
     shader_dir: &Path,
     shader_cache_dir: Option<&Path>,
@@ -2456,29 +2523,31 @@ fn prepare_draws(
     let mut cs_patch_cache: HashMap<(PathBuf, u64, usize, usize, [u32; 4]), Vec<u8>> =
         HashMap::new();
     let mut ps_refl_cache: HashMap<PathBuf, PsReflection> = HashMap::new();
+    let mut layouts = HashMap::new();
+    let mut shader_paths = HashMap::new();
+    let mut resolve_path = |explicit: Option<&str>, hash: &str, stage: &'static str| {
+        let key = (explicit.map(str::to_owned), hash.to_owned(), stage);
+        shader_paths.entry(key)
+            .or_insert_with(|| resolve_shader_bin(explicit, shader_dir, shader_cache_dir, hash, stage))
+            .clone()
+    };
 
     let mut out = Vec::with_capacity(scene.draws.len());
     let mut max_ps_srvs = 13usize;
     let mut max_vs_srvs = 0usize;
 
+    let files = &mut batch.files;
+    let discoveries = &mut batch.discoveries;
     for draw in &scene.draws {
-        let dump_dir = PathBuf::from(&draw.dump_dir);
-        let disc = discover_draw(&dump_dir, &draw.draw_id)?;
+        let key = (&draw.dump_dir, &draw.draw_id);
+        let disc: &DiscoveredDraw = match discoveries.entry((draw.dump_dir.clone(), draw.draw_id.clone())) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) =>
+                e.insert(discover_draw(Path::new(&draw.dump_dir), &draw.draw_id)?),
+        };
 
-        let vs_path = resolve_shader_bin(
-            draw.vs_bin.as_deref(),
-            shader_dir,
-            shader_cache_dir,
-            &disc.vs_hash,
-            "vs",
-        );
-        let ps_path = resolve_shader_bin(
-            draw.ps_bin.as_deref(),
-            shader_dir,
-            shader_cache_dir,
-            &disc.ps_hash,
-            "ps",
-        );
+        let vs_path = resolve_path(draw.vs_bin.as_deref(), &disc.vs_hash, "vs");
+        let ps_path = resolve_path(draw.ps_bin.as_deref(), &disc.ps_hash, "ps");
         let (vs, vs_code) = dx.load_vs(&vs_path)?;
         let (ps, ps_code) = dx.load_ps_with_code(&ps_path)?;
         let ps_refl = ps_refl_cache
@@ -2496,7 +2565,12 @@ fn prepare_draws(
                 vb1_stride
             );
         }
-        let il = build_input_layout(dx, &vs_code, &disc, vb0_stride, vb1_stride)?;
+        let layout_key = (key, vs_path, vb0_stride, vb1_stride);
+        let il = match layouts.entry(layout_key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) =>
+                e.insert(build_input_layout(dx, &vs_code, disc, vb0_stride, vb1_stride)?),
+        }.clone();
 
         let cull_mode = match draw.cull.as_deref() {
             Some(s) => parse_cull_strict(s)?,
@@ -2510,7 +2584,7 @@ fn prepare_draws(
         let cb1_orig = disc
             .vs_cbs
             .get(&1)
-            .map(|(p, _)| fs::read(p))
+            .map(|(p, _)| files.constant(p).map(<[u8]>::to_vec))
             .transpose()?
             .unwrap_or_default();
 
@@ -2518,7 +2592,7 @@ fn prepare_draws(
         let mut vs_cb0_raw: Option<Vec<u8>> = None;
         let vs_cb0_base = match disc.vs_cbs.get(&0) {
             Some((p, _)) => {
-                let raw = fs::read(p)?;
+                let raw = files.constant(p)?.to_vec();
                 vs_cb0_raw = Some(raw.clone());
                 let mut b = raw;
                 if let Some(ref cam) = scene.camera {
@@ -2532,7 +2606,7 @@ fn prepare_draws(
         let mut ps_cb0_raw: Option<Vec<u8>> = None;
         let ps_cb0_base = match disc.ps_cbs.get(&0) {
             Some((p, _)) => {
-                let mut raw = fs::read(p)?;
+                let mut raw = files.constant(p)?.to_vec();
                 if let Some(ref light) = effective_lighting {
                     raw = patch_cb0_lighting(
                         &raw,
@@ -2701,15 +2775,9 @@ fn prepare_draws(
             .or_else(|| disc.ib.clone())
             .ok_or_else(|| anyhow!("Missing ib for draw {}", draw.draw_id))?;
 
-        let vb0_bytes =
-            fs::read(&vb0_path).with_context(|| format!("read vb0 {}", vb0_path.display()))?;
-        let vb1_bytes =
-            fs::read(&vb1_path).with_context(|| format!("read vb1 {}", vb1_path.display()))?;
-        let ib_bytes =
-            fs::read(&ib_path).with_context(|| format!("read ib {}", ib_path.display()))?;
-        let vb0 = dx.create_buffer(&vb0_bytes, D3D11_BIND_VERTEX_BUFFER, 0)?;
-        let vb1 = dx.create_buffer(&vb1_bytes, D3D11_BIND_VERTEX_BUFFER, 0)?;
-        let ib = dx.create_buffer(&ib_bytes, D3D11_BIND_INDEX_BUFFER, 0)?;
+        let (vb0, _) = files.immutable(dx, &vb0_path, D3D11_BIND_VERTEX_BUFFER, "vb0")?;
+        let (vb1, _) = files.immutable(dx, &vb1_path, D3D11_BIND_VERTEX_BUFFER, "vb1")?;
+        let (ib, ib_len) = files.immutable(dx, &ib_path, D3D11_BIND_INDEX_BUFFER, "ib")?;
 
         let is_u32 = match draw.ib_format.as_deref() {
             Some(s) => parse_ib_format_strict(s)?,
@@ -2726,15 +2794,15 @@ fn prepare_draws(
         } else {
             0
         };
-        if (ib_byte_offset as usize) > ib_bytes.len() {
+        if (ib_byte_offset as usize) > ib_len {
             bail!(
                 "Draw {}: ib byte_offset ({}) exceeds ib file size ({})",
                 draw.draw_id,
                 ib_byte_offset,
-                ib_bytes.len()
+                ib_len
             );
         }
-        let total_indices = ((ib_bytes.len() - ib_byte_offset as usize) / elem_bytes) as u32;
+        let total_indices = ((ib_len - ib_byte_offset as usize) / elem_bytes) as u32;
         let idx_start = draw.index_start.unwrap_or_else(|| {
             if draw.ib_path.is_none() {
                 disc.first_index
@@ -2756,7 +2824,7 @@ fn prepare_draws(
                 idx_start,
                 (idx_start as u64) + (idx_count as u64),
                 total_indices,
-                ib_bytes.len(),
+                ib_len,
                 if is_u32 { "u32" } else { "u16" }
             );
         }
@@ -2781,10 +2849,10 @@ fn prepare_draws(
                 .and_then(|p| p.ps_cb_slot)
                 .or(draw.ps_cb_slot),
             cs_vs_slot,
-            &disc,
+            disc,
         );
         let f4_vs_slot = draw.vs_cb_slot.unwrap_or(2);
-        let f4_ps_slot = resolve_ps_cb_target_slot(draw.ps_cb_slot, f4_vs_slot, &disc);
+        let f4_ps_slot = resolve_ps_cb_target_slot(draw.ps_cb_slot, f4_vs_slot, disc);
 
         let mut build_static_cb = |dx: &mut Dx11Renderer,
                                    stage_cbs: &HashMap<u32, (PathBuf, String)>,
@@ -2795,7 +2863,12 @@ fn prepare_draws(
             let Some((p, _)) = stage_cbs.get(&slot) else {
                 return Ok(None);
             };
-            let mut b = fs::read(p)?;
+            if !(apply_cs && draw.cb2_patch_cs.is_some())
+                && !(apply_f4 && !draw.cb2_float4_overrides.is_empty())
+            {
+                return Ok(Some(files.immutable(dx, p, D3D11_BIND_CONSTANT_BUFFER, "cb")?.0));
+            }
+            let mut b = files.constant(p)?.to_vec();
             if apply_cs {
                 if let Some(ref patch) = draw.cb2_patch_cs {
                     let hlsl_path = PathBuf::from(&patch.hlsl);
@@ -3186,6 +3259,61 @@ fn rig_source_from_cli(spec: &str) -> sequence::RigSource {
     }
 }
 
+// Limit CPU fan-out and avoid resolving paths for unused skin shaders.
+fn startup_shaders(scene: &SceneSpec, cli: &CliOverrides) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut add = |name: &str| {
+        if paths.len() == 4 {
+            return;
+        }
+        if let Ok(path) = fs::canonicalize(name) {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    };
+    let physics = if let Some(seq) = &scene.sequence {
+        seq.physics_cs.as_ref()
+    } else {
+        scene.pose.as_ref().and_then(|p| p.physics_cs.as_ref())
+    };
+    if let Some(p) = physics {
+        add(&p.pass1_hlsl);
+    }
+    let skin = scene.sequence.is_some() || scene.pose.is_some() || cli.pose.is_some();
+    let mut groups = std::collections::HashSet::new();
+    for draw in &scene.draws {
+        if let Some(patch) = &draw.cb2_patch_cs {
+            add(&patch.hlsl);
+        }
+        if skin
+            && draw.skin_weights.is_some()
+            && draw.skin_group.as_ref().is_none_or(|g| groups.insert(g))
+        {
+            if let Some(path) = &draw.skin_cs_hlsl {
+                add(path);
+            }
+        }
+    }
+    paths
+}
+
+#[derive(Default)]
+struct Batch {
+    files: assets::SceneFiles,
+    discoveries: HashMap<(String, String), DiscoveredDraw>,
+    output: Option<FrameOutput>,
+}
+
+impl Batch {
+    fn finish(&mut self, dx: &Dx11Renderer) -> Result<()> {
+        if let Some(mut out) = self.output.take() {
+            out.queue.finish(dx, out.resolver.as_deref())?;
+        }
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     let cli = parse_cli()?;
     if cli.list_poses {
@@ -3202,14 +3330,74 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut dx = Dx11Renderer::new()?;
+    let mut batch = Batch::default();
+    let mut renderer = None;
     let mut dlss_ctx: Option<NgxDlssContext> = None;
-
-    for spec_path in &cli.scenes {
-        let raw = fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path))?;
-        let mut scene: SceneSpec =
-            serde_json::from_str(&raw).with_context(|| format!("parse {}", spec_path))?;
-        render_scene(&mut dx, &mut dlss_ctx, &mut scene, &cli)?;
+    let started_all = std::time::Instant::now();
+    let result = (|| -> Result<()> {
+        for spec_path in &cli.scenes {
+            let raw =
+                fs::read_to_string(spec_path).with_context(|| format!("read {}", spec_path))?;
+            let mut scene: SceneSpec =
+                serde_json::from_str(&raw).with_context(|| format!("parse {}", spec_path))?;
+            if renderer.is_none() {
+                let start = std::time::Instant::now();
+                let files = startup_shaders(&scene, &cli);
+                let count = files.len();
+                let textures: std::collections::BTreeSet<_> = scene
+                    .draws
+                    .iter()
+                    .flat_map(|d| d.tex_overrides.iter())
+                    .filter(|(slot, _)| **slot < 32)
+                    .map(|(_, path)| PathBuf::from(path))
+                    .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dds")))
+                    .collect();
+                renderer = Some(Dx11Renderer::with_startup_assets(
+                    files,
+                    textures.into_iter().take(64).collect(),
+                )?);
+                if cli.profile {
+                    eprintln!(
+                        "PROFILE device_ms={:.3} shader_jobs={count}",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            let started = std::time::Instant::now();
+            let dx = renderer.as_mut().unwrap();
+            if !cli.batch || batch.files.over_budget() || batch.discoveries.len() > 4096 {
+                batch.files = assets::SceneFiles::default();
+                batch.discoveries.clear();
+                dx.paths.clear();
+            }
+            render_scene(dx, &mut dlss_ctx, &mut scene, &cli, &mut batch)?;
+            dx.finish_first_scene();
+            if cli.profile {
+                eprintln!(
+                    "PROFILE scene_ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        Ok(())
+    })();
+    // Flush earlier jobs even when a later JSON fails. An I/O error already
+    // returned by enqueue must survive the writer's subsequent disconnection.
+    let drained = renderer.as_ref().map_or(Ok(()), |dx| batch.finish(dx));
+    result.and(drained)?;
+    // Release the NGX context before the hardware device.
+    if dlss_ctx.is_some() {
+        let shutdown = std::time::Instant::now();
+        drop(dlss_ctx);
+        if cli.profile {
+            eprintln!("PROFILE ngx_shutdown_ms={:.3}", shutdown.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    if cli.profile {
+        eprintln!(
+            "PROFILE total_ms={:.3}",
+            started_all.elapsed().as_secs_f64() * 1000.0
+        );
     }
     Ok(())
 }
@@ -3219,7 +3407,10 @@ fn render_scene(
     dlss_ctx: &mut Option<NgxDlssContext>,
     scene: &mut SceneSpec,
     cli: &CliOverrides,
+    batch: &mut Batch,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
+    // Resolve CLI `--pose` / `--pose-rig` / `--pose-file` / `--pose-camera` overrides before camera/lighting setup.
     if let Some(ref cli_pose) = cli.pose {
         if let Some(ref mut ps) = scene.pose {
             ps.preset = cli_pose.clone();
@@ -3277,6 +3468,7 @@ fn render_scene(
         }
     }
 
+    // Apply pose preset's recommended camera framing when `use_pose_camera` or `--pose-camera` is active.
     let active_pose_for_cam: Option<(String, Option<PathBuf>, bool)> = if let Some(ref ps) = scene.pose {
         Some((
             ps.preset.clone(),
@@ -3438,7 +3630,11 @@ fn render_scene(
                     .ok()
                     .and_then(|p| p.parent().map(|d| d.join("ngx_logs")))
                     .unwrap_or_else(|| PathBuf::from("ngx_logs"));
+                let init = std::time::Instant::now();
                 *dlss_ctx = Some(NgxDlssContext::new(&dx.device, &dlss_dll_dir, &log_dir)?);
+                if cli.profile {
+                    eprintln!("PROFILE ngx_init_ms={:.3}", init.elapsed().as_secs_f64() * 1000.0);
+                }
             }
             dlss_ctx
                 .as_mut()
@@ -3470,88 +3666,24 @@ fn render_scene(
         _ => 16,
     });
 
+    if let Some(pass) = &dx.resolver {
+        if !pass.matches(out_w, out_h, aa_mode, tonemap_mode == TonemapMode::Ingame) {
+            batch.finish(dx)?;
+            dx.resolver = None;
+        }
+    }
+    if dx.ingame_post.as_ref().is_some_and(|plan| {
+        tonemap_mode != TonemapMode::Ingame || !plan.has_size(out_w, out_h)
+    }) {
+        dx.ingame_post = None;
+    }
     let scene_uses_stencil = scene.draws.iter().any(|d| {
         d.stencil_ref.is_some() || d.stencil_func.is_some() || d.stencil_pass.is_some()
     });
 
-    unsafe {
-        // Single HDR color render target o0 (drops unused o1..o4 MRTs, saving ~256 MB VRAM at 4096^2).
-        // Includes UNORDERED_ACCESS so `dx.sanitize_hdr_uav` runs in-place before DLSS!
-        let rt0_desc = D3D11_TEXTURE2D_DESC {
-            Width: render_w,
-            Height: render_h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0
-                | D3D11_BIND_SHADER_RESOURCE.0
-                | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
-            ..Default::default()
-        };
-        let mut rt0_tex = None;
-        dx.device.CreateTexture2D(&rt0_desc, None, Some(&mut rt0_tex))?;
-        let rt0_tex = rt0_tex.unwrap();
-        let mut rtv0 = None;
-        dx.device
-            .CreateRenderTargetView(&rt0_tex, None, Some(&mut rtv0))?;
-        let rtv0 = rtv0.unwrap();
-
-        // Depth buffer: R32_TYPELESS (D32_FLOAT) by default for 100% DLSS compatibility,
-        // or R32G8X24_TYPELESS (D32_FLOAT_S8X24_UINT) when any draw enables stencil (H11).
-        let (ds_tex_fmt, dsv_fmt) = if scene_uses_stencil {
-            (
-                DXGI_FORMAT_R32G8X24_TYPELESS,
-                DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-            )
-        } else {
-            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT)
-        };
-        let ds_desc = D3D11_TEXTURE2D_DESC {
-            Width: render_w,
-            Height: render_h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: ds_tex_fmt,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_DEPTH_STENCIL.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            ..Default::default()
-        };
-        let mut ds_tex = None;
-        dx.device.CreateTexture2D(&ds_desc, None, Some(&mut ds_tex))?;
-        let ds_tex = ds_tex.unwrap();
-        let dsv_desc = D3D11_DEPTH_STENCIL_VIEW_DESC {
-            Format: dsv_fmt,
-            ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2D,
-            Flags: 0,
-            Anonymous: D3D11_DEPTH_STENCIL_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_DSV { MipSlice: 0 },
-            },
-        };
-        let mut dsv = None;
-        dx.device
-            .CreateDepthStencilView(&ds_tex, Some(&dsv_desc), Some(&mut dsv))?;
-        let dsv = dsv.unwrap();
-
-        let dss_desc = D3D11_DEPTH_STENCIL_DESC {
-            DepthEnable: true.into(),
-            DepthWriteMask: D3D11_DEPTH_WRITE_MASK_ALL,
-            DepthFunc: D3D11_COMPARISON_GREATER_EQUAL,
-            StencilEnable: false.into(),
-            ..Default::default()
-        };
-        let mut dss = None;
-        dx.device
-            .CreateDepthStencilState(&dss_desc, Some(&mut dss))?;
-        let dss = dss.unwrap();
+    {
+        let targets::Targets { rt0_tex, rtv0, ds_tex, dsv, dss, .. } =
+            targets::Targets::acquire(dx, render_w, render_h, scene_uses_stencil)?;
 
         // C1: Couple `lit_shadow_srv` value to `shadow_cmp` so `"lit"` is ALWAYS 100% lit under both "le" and "ge"!
         let (lit_shadow_val, cmp_samp) = match shadow_cmp {
@@ -3577,6 +3709,7 @@ fn render_scene(
 
         let (mut prepared, max_ps_srvs, max_vs_srvs) = prepare_draws(
             dx,
+            batch,
             scene,
             &shader_dir,
             shader_cache_dir.as_deref(),
@@ -3590,8 +3723,90 @@ fn render_scene(
             render_h,
         )?;
 
-        if let Some(ref seq) = scene.sequence {
-            return sequence::render_sequence(
+        let post = if tonemap_mode == TonemapMode::Ingame {
+            let effective_flip_y = scene.flip_y_output ^ scene.camera.is_some();
+            let params = match lighting_preset {
+                Some(p) if p != LightingPreset::Dump => {
+                    build_preset_post_params(p, scene.exposure, bloom_scale, effective_flip_y)
+                }
+                _ => scene
+                    .draws
+                    .first()
+                    .and_then(|d| {
+                        discover_post_from_dump(
+                            dx,
+                            Path::new(&d.dump_dir),
+                            scene.camera.is_some(),
+                            scene.exposure,
+                            bloom_scale,
+                            effective_flip_y,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        let fallback_p = infer_fallback_preset_from_draws(&prepared);
+                        build_preset_post_params(
+                            fallback_p,
+                            scene.exposure,
+                            bloom_scale,
+                            effective_flip_y,
+                        )
+                    }),
+            };
+            Some(params)
+        } else {
+            None
+        };
+
+        let resolver = if cli.cpu_resolve {
+            None
+        } else {
+            match resolve::Resolver::acquire(dx, out_w, out_h, aa_mode, post.is_some()) {
+                Ok(pass) => Some(pass),
+                Err(e) => {
+                    eprintln!("GPU resolve unavailable, using CPU reference: {e:#}");
+                    None
+                }
+            }
+        };
+        if cli.profile {
+            eprintln!("PROFILE prepare_ms={:.3} resolve={}", started.elapsed().as_secs_f64() * 1000.0,
+                if resolver.is_some() { "gpu" } else { "cpu" });
+        }
+        if scene.sequence.is_none() && scene.output_png.trim().is_empty() {
+            if scene.pose.is_some() {
+                bail!("Pose scene requires non-empty 'output_png'");
+            }
+            bail!("Static scene requires non-empty 'output_png' (or provide 'sequence')");
+        }
+
+        // Independent stills and single poses may share readback and encoding.
+        // Finish before a sequence, incompatible resources, or CPU fallback.
+        let overlap = cli.batch && scene.sequence.is_none()
+            && resolver.is_some() && post.is_some();
+        let reuse = overlap && batch.output.as_ref().is_some_and(|old|
+            old.resolver.as_ref().zip(resolver.as_ref())
+                .is_some_and(|(a,b)| std::rc::Rc::ptr_eq(a,b)));
+        if !reuse { batch.finish(dx)?; }
+        let burst = overlap || scene.sequence.as_ref().is_some_and(|s| s.max_render_frames != Some(1));
+        // The batch owns the queue even during submission. An early return can
+        // never drop a previous scene's pending readbacks before main drains them.
+        let output = match &mut batch.output {
+            Some(active) => {
+                // Reuse requires the very same resolver. Post settings can vary.
+                active.post = post;
+                active.pose_done = None;
+                active
+            }
+            None => batch.output.insert(FrameOutput {
+                post,
+                resolver,
+                queue: output::Queue::new(out_w, out_h, burst, cli.compact_png, cli.profile)?,
+                profile: cli.profile,
+                pose_done: None,
+            }),
+        };
+        let submitted = if let Some(ref seq) = scene.sequence {
+            sequence::render_sequence(
                 dx,
                 dlss_ctx,
                 scene,
@@ -3603,10 +3818,7 @@ fn render_scene(
                 render_h,
                 aa_mode,
                 tonemap_mode,
-                lighting_preset,
-                shadow_mode,
-                shadow_cmp,
-                bloom_scale,
+                output,
                 dlss_preset,
                 dlss_auto_exposure,
                 dlss_jitter_sign,
@@ -3621,14 +3833,9 @@ fn render_scene(
                 &mut prepared,
                 max_ps_srvs,
                 max_vs_srvs,
-            );
-        }
-
-        if let Some(ref pose_spec) = scene.pose {
-            if scene.output_png.trim().is_empty() {
-                bail!("Pose scene requires non-empty 'output_png'");
-            }
-            return sequence::render_single_pose(
+            )
+        } else if let Some(ref pose_spec) = scene.pose {
+            sequence::render_single_pose(
                 dx,
                 dlss_ctx,
                 scene,
@@ -3641,10 +3848,7 @@ fn render_scene(
                 render_h,
                 aa_mode,
                 tonemap_mode,
-                lighting_preset,
-                shadow_mode,
-                shadow_cmp,
-                bloom_scale,
+                output,
                 dlss_preset,
                 dlss_auto_exposure,
                 dlss_jitter_sign,
@@ -3659,46 +3863,55 @@ fn render_scene(
                 &mut prepared,
                 max_ps_srvs,
                 max_vs_srvs,
-            );
-        }
+            )
+        } else {
+            render_prepared_frame_to_png(
+                dx,
+                dlss_ctx,
+                scene,
+                Path::new(&scene.output_png),
+                out_w,
+                out_h,
+                render_w,
+                render_h,
+                aa_mode,
+                tonemap_mode,
+                output,
+                dlss_preset,
+                dlss_auto_exposure,
+                dlss_jitter_sign,
+                temporal_frames,
+                &rt0_tex,
+                &rtv0,
+                &ds_tex,
+                &dsv,
+                &dss,
+                &clamp_samp,
+                scene_uses_stencil,
+                &prepared,
+                max_ps_srvs,
+                max_vs_srvs,
+            )
+        };
 
-        if scene.output_png.trim().is_empty() {
-            bail!("Static scene requires non-empty 'output_png' (or provide 'sequence')");
+        if overlap {
+            return submitted;
         }
-
-        render_prepared_frame_to_png(
-            dx,
-            dlss_ctx,
-            scene,
-            Path::new(&scene.output_png),
-            out_w,
-            out_h,
-            render_w,
-            render_h,
-            aa_mode,
-            tonemap_mode,
-            lighting_preset,
-            shadow_mode,
-            shadow_cmp,
-            bloom_scale,
-            dlss_preset,
-            dlss_auto_exposure,
-            dlss_jitter_sign,
-            temporal_frames,
-            &rt0_tex,
-            &rtv0,
-            &ds_tex,
-            &dsv,
-            &dss,
-            &clamp_samp,
-            scene_uses_stencil,
-            &prepared,
-            max_ps_srvs,
-            max_vs_srvs,
-        )?;
+        // render_sequence still drains before SEQUENCE DONE. On an earlier
+        // error, finish the already submitted frames and keep that first error.
+        let drained = batch.finish(dx);
+        submitted.and(drained)?;
     }
 
     Ok(())
+}
+
+pub(crate) struct FrameOutput {
+    post: Option<IngamePostParams>,
+    resolver: Option<std::rc::Rc<resolve::Resolver>>,
+    queue: output::Queue,
+    profile: bool,
+    pose_done: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3713,10 +3926,7 @@ pub(crate) fn render_prepared_frame_to_png(
     render_h: u32,
     aa_mode: AaMode,
     tonemap_mode: TonemapMode,
-    lighting_preset: Option<LightingPreset>,
-    _shadow_mode: ShadowMode,
-    _shadow_cmp: ShadowCmp,
-    bloom_scale: f32,
+    output: &mut FrameOutput,
     dlss_preset: DlssPreset,
     dlss_auto_exposure: bool,
     dlss_jitter_sign: f32,
@@ -3733,55 +3943,35 @@ pub(crate) fn render_prepared_frame_to_png(
     max_vs_srvs: usize,
 ) -> Result<()> {
     unsafe {
+        let started = std::time::Instant::now();
+        let gpu = output.resolver.as_deref();
         let empty_ps_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_ps_srvs];
         let empty_vs_srvs: Vec<Option<ID3D11ShaderResourceView>> = vec![None; max_vs_srvs];
 
         // Execute selected AA pipeline to produce final Linear HDR + foreground coverage at (out_w, out_h).
         // L23: Pass `zero_base_jitter = true` consistently across ALL modes so `ssaa4x` matches `taa`/`dlaa`.
-        let final_hdr: Vec<[f32; 4]> = match aa_mode {
-            AaMode::None => {
+        let cpu_hdr: Option<Vec<[f32; 4]>> = match aa_mode {
+            AaMode::None | AaMode::Ssaa2x | AaMode::Ssaa4x => {
                 execute_render_pass(
-                    dx,
-                    rtv0,
-                    dsv,
-                    dss,
-                    clamp_samp,
-                    &scene.clear_color,
-                    scene_uses_stencil,
-                    render_w,
-                    render_h,
-                    prepared,
-                    0.0,
-                    0.0,
-                    true,
+                    dx, rtv0, dsv, dss, clamp_samp, &scene.clear_color, scene_uses_stencil,
+                    render_w, render_h, prepared, 0.0, 0.0, true,
                 )?;
-                readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?
-            }
-            AaMode::Ssaa2x | AaMode::Ssaa4x => {
-                let scale = if aa_mode == AaMode::Ssaa4x { 4 } else { 2 };
-                execute_render_pass(
-                    dx,
-                    rtv0,
-                    dsv,
-                    dss,
-                    clamp_samp,
-                    &scene.clear_color,
-                    scene_uses_stencil,
-                    render_w,
-                    render_h,
-                    prepared,
-                    0.0,
-                    0.0,
-                    true,
-                )?;
-                let hi = readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?;
-                downsample_box_linear(&hi, out_w, out_h, scale)
+                if let Some(pass) = gpu {
+                    pass.sample(dx, rt0_tex, scene, 0, 1)?;
+                    None
+                } else {
+                    let hi = readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?;
+                    Some(if aa_mode == AaMode::None { hi } else {
+                        downsample_box_linear(&hi, out_w, out_h, render_w / out_w)
+                    })
+                }
             }
             AaMode::Taa => {
                 let n = temporal_frames;
-                let mut accum = vec![[0.0f64; 3]; (out_w as usize) * (out_h as usize)];
-                let mut cov_sum = vec![0.0f64; (out_w as usize) * (out_h as usize)];
-                let mut w_sum = vec![0.0f64; (out_w as usize) * (out_h as usize)];
+                let count = if gpu.is_some() { 0 } else { (out_w * out_h) as usize };
+                let mut accum = vec![[0.0f64; 3]; count];
+                let mut cov_sum = vec![0.0f64; count];
+                let mut w_sum = vec![0.0f64; count];
                 for f in 0..n {
                     let jx = halton(f + 1, 2) - 0.5;
                     let jy = halton(f + 1, 3) - 0.5;
@@ -3800,6 +3990,10 @@ pub(crate) fn render_prepared_frame_to_png(
                         jy,
                         true,
                     )?;
+                    if let Some(pass) = gpu {
+                        pass.sample(dx, rt0_tex, scene, f, n)?;
+                        continue;
+                    }
                     let frame =
                         readback_hdr_rgba(dx, rt0_tex, render_w, render_h, &scene.clear_color)?;
                     // Karis luminance weighting on sanitized non-negative finite HDR
@@ -3817,7 +4011,7 @@ pub(crate) fn render_prepared_frame_to_png(
                     }
                 }
                 let inv_n = 1.0 / (n as f64);
-                accum
+                gpu.is_none().then(|| accum
                     .into_iter()
                     .zip(w_sum)
                     .zip(cov_sum)
@@ -3830,7 +4024,7 @@ pub(crate) fn render_prepared_frame_to_png(
                             ((cs * inv_n) as f32).clamp(0.0, 1.0),
                         ]
                     })
-                    .collect()
+                    .collect())
             }
             AaMode::Dlss(quality) => {
                 // Dedicated static-scene zero motion vector buffer (R16G16_FLOAT)
@@ -3880,6 +4074,7 @@ pub(crate) fn render_prepared_frame_to_png(
                 let dlss_out = dlss_out.unwrap();
 
                 let dlss = dlss_ctx.as_mut().unwrap();
+                let feature = std::time::Instant::now();
                 dlss.ensure_feature(
                     &dx.ctx,
                     render_w,
@@ -3890,6 +4085,9 @@ pub(crate) fn render_prepared_frame_to_png(
                     dlss_preset,
                     dlss_auto_exposure,
                 )?;
+                if output.profile {
+                    eprintln!("PROFILE ngx_feature_ms={:.3}", feature.elapsed().as_secs_f64() * 1000.0);
+                }
 
                 for f in 0..temporal_frames {
                     let jx = halton(f + 1, 2) - 0.5;
@@ -3933,11 +4131,16 @@ pub(crate) fn render_prepared_frame_to_png(
                     )?;
                 }
 
-                readback_hdr_rgba(dx, &dlss_out, out_w, out_h, &scene.clear_color)?
+                if let Some(pass) = gpu {
+                    pass.sample(dx, &dlss_out, scene, 0, 1)?;
+                    None
+                } else {
+                    Some(readback_hdr_rgba(dx, &dlss_out, out_w, out_h, &scene.clear_color)?)
+                }
             }
         };
 
-        // M21: Always unbind OM RTVs/DSV and shader SRVs at end of scene so VRAM is released before Scene 2
+        // Unbind before reading back or reusing the targets in another pass.
         dx.ctx.OMSetRenderTargets(None, None);
         dx.ctx.PSSetShaderResources(0, Some(&empty_ps_srvs));
         if !empty_vs_srvs.is_empty() {
@@ -3948,105 +4151,88 @@ pub(crate) fn render_prepared_frame_to_png(
         // keeps custom-camera PNGs upright while preserving exact backwards compatibility for `camera: None` scenes!
         let effective_flip_y = scene.flip_y_output ^ scene.camera.is_some();
 
-        let mut fg_count = 0u64;
-        let mut fg_sum = [0.0f64; 3];
-        for c in &final_hdr {
-            if c[3] > 1e-3 {
-                fg_count += 1;
-                fg_sum[0] += sanitize_hdr(c[0] * scene.exposure) as f64;
-                fg_sum[1] += sanitize_hdr(c[1] * scene.exposure) as f64;
-                fg_sum[2] += sanitize_hdr(c[2] * scene.exposure) as f64;
-            }
+        let ticket = output::Ticket {
+            path: output_png.to_path_buf(),
+            pose_done: output.pose_done.take(),
+            description: format!("{}x{}, render={}x{}, aa={}, frames={}, draws={}",
+                out_w, out_h, render_w, render_h, aa_mode.label(), temporal_frames, scene.draws.len()),
+            started,
+        };
+        if let (Some(pass), Some(post)) = (gpu, &output.post) {
+            return output.queue.enqueue(dx, pass, post, ticket);
         }
-
-        let rgba = if tonemap_mode == TonemapMode::Ingame {
-            let post_params = match lighting_preset {
-                Some(p) if p != LightingPreset::Dump => {
-                    build_preset_post_params(p, scene.exposure, bloom_scale, effective_flip_y)
-                }
-                _ => scene
-                    .draws
-                    .first()
-                    .and_then(|d| {
-                        discover_post_from_dump(
-                            dx,
-                            Path::new(&d.dump_dir),
-                            scene.camera.is_some(),
-                            scene.exposure,
-                            bloom_scale,
-                            effective_flip_y,
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        let fallback_p = infer_fallback_preset_from_draws(prepared);
-                        build_preset_post_params(
-                            fallback_p,
-                            scene.exposure,
-                            bloom_scale,
-                            effective_flip_y,
-                        )
-                    }),
+        {
+            let final_hdr = match cpu_hdr {
+                Some(pixels) => pixels,
+                None => gpu.context("missing HDR source")?.pixels(dx)?,
             };
-            dx.run_ingame_post(&final_hdr, out_w, out_h, &post_params)?
-        } else {
-            let mut buf = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
-            for y in 0..out_h {
-                let src_y = if effective_flip_y {
-                    out_h - 1 - y
-                } else {
-                    y
-                };
-                let row_off = (src_y as usize) * (out_w as usize);
-                for x in 0..out_w {
-                    let c = final_hdr[row_off + x as usize];
-                    let r = sanitize_hdr(c[0] * scene.exposure);
-                    let g = sanitize_hdr(c[1] * scene.exposure);
-                    let b = sanitize_hdr(c[2] * scene.exposure);
-                    let o = ((y as usize) * (out_w as usize) + (x as usize)) * 4;
-                    let [tr, tg, tb] = tonemap_rgb(r, g, b, tonemap_mode);
-                    buf[o] = tr;
-                    buf[o + 1] = tg;
-                    buf[o + 2] = tb;
-                    buf[o + 3] = 255;
+            let mut fg_count = 0u64;
+            let mut fg_sum = [0.0f64; 3];
+            for c in &final_hdr {
+                if c[3] > 1e-3 {
+                    fg_count += 1;
+                    fg_sum[0] += sanitize_hdr(c[0] * scene.exposure) as f64;
+                    fg_sum[1] += sanitize_hdr(c[1] * scene.exposure) as f64;
+                    fg_sum[2] += sanitize_hdr(c[2] * scene.exposure) as f64;
                 }
             }
-            buf
-        };
 
-        save_png(output_png, out_w, out_h, &rgba)?;
-        let mean = if fg_count > 0 {
-            [
-                fg_sum[0] / fg_count as f64,
-                fg_sum[1] / fg_count as f64,
-                fg_sum[2] / fg_count as f64,
-            ]
-        } else {
-            [0.0; 3]
-        };
-        println!(
-            "RENDERED {} ({}x{}, render={}x{}, aa={}, frames={}, draws={}, fg_px={}, mean_hdr=[{:.3},{:.3},{:.3}])",
-            output_png.display(),
-            out_w,
-            out_h,
-            render_w,
-            render_h,
-            aa_mode.label(),
-            temporal_frames,
-            scene.draws.len(),
-            fg_count,
-            mean[0],
-            mean[1],
-            mean[2]
-        );
+            let rgba = if let Some(post) = &output.post {
+                dx.run_ingame_post(&final_hdr, out_w, out_h, post)?
+            } else {
+                tonemap_rows(&final_hdr, out_w as usize, out_h as usize,
+                    effective_flip_y, scene.exposure, tonemap_mode)
+            };
+
+            output.queue.submit(ticket, rgba, (fg_count, fg_sum))
+        }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn parallel_tonemap_matches_scalar_with_flips_and_special_values() {
+        let (w, h) = (521, 307);
+        let mut seed = 171u32;
+        let hdr: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| match i % 19 {
+                0..=3 => [0.0; 4],
+                4 => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
+                5..=8 => [0.0031308, 0.04045, 0.18, 1.0],
+                _ => std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 8) as f32 / 4194304.0 - 0.25
+                }),
+            })
+            .collect();
+        for mode in [
+            TonemapMode::Srgb,
+            TonemapMode::Aces,
+            TonemapMode::Reinhard,
+            TonemapMode::IngameLegacy,
+        ] {
+            for flip in [false, true] {
+                let got = tonemap_rows(&hdr, w, h, flip, 1.3, mode);
+                for y in 0..h {
+                    for x in 0..w {
+                        let c = hdr[(if flip { h - 1 - y } else { y }) * w + x];
+                        let [r, g, b, _] = c.map(|v| sanitize_hdr(v * 1.3));
+                        let [r, g, b] = tonemap_rgb(r, g, b, mode);
+                        let off = (w * y + x) * 4;
+                        assert_eq!(
+                            &got[off..off + 4],
+                            &[r, g, b, 255],
+                            "{mode:?} {flip} {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_sanitize_and_tonemap_non_finite() {
