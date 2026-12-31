@@ -16,22 +16,25 @@ use crate::motion::{
     check_fps, parent_first_order, rigid_between, smoothstep, MotionFrame, PaletteTopology,
     RootPose, MAX_FRAMES,
 };
-use crate::rig::RigSpec;
+use crate::rig::{JointSpec, RigSpec};
 use crate::xmath::{Mat4, Quat, Vec3};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::iter::successors;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-/// Downward rest-pose arm angle (A-pose slope in degrees).
+/// Default downward angle of rest-pose arms in A-pose rigs.
 pub const DEFAULT_A_POSE_DEG: f64 = 35.0;
 
 const GRAVITY: f64 = 9.81;
 const COMPONENT_FLOAT: u32 = 5126;
 /// Sampling rate used to find takeoff and touchdown on the hips curve.
 const HIPS_CURVE_HZ: f64 = 120.0;
+/// Maximum number of samples `hips_curve` will allocate (~833 s at 120 Hz), preventing OOM on
+/// corrupt or extreme glTF clip durations (`M62`).
+const MAX_HIPS_CURVE_STEPS: usize = MAX_FRAMES;
 
 // ---- glTF JSON -----------------------------------------------------------------------------
 
@@ -204,10 +207,35 @@ impl Trs {
             let m = Mat4 {
                 r: std::array::from_fn(|i| std::array::from_fn(|j| m[i * 4 + j])),
             };
+            let (a, b, c) = (m.row3(0), m.row3(1), m.row3(2));
+            let (mut sx, mut sy, mut sz) = (a.len(), b.len(), c.len());
+            let det = a.dot(b.cross(c));
+            // Factor out -I symmetrically when det < 0 so reflections survive decomposition
+            // and `to_mat4()` reconstructs `m` without turning mirrors into 180-deg rotations.
+            let rot_m = if sx > 1e-12 && sy > 1e-12 && sz > 1e-12 {
+                let sign = if det < 0.0 {
+                    sx = -sx;
+                    sy = -sy;
+                    sz = -sz;
+                    -1.0
+                } else {
+                    1.0
+                };
+                Mat4 {
+                    r: [
+                        [a.0[0] / sx.abs() * sign, a.0[1] / sx.abs() * sign, a.0[2] / sx.abs() * sign, 0.0],
+                        [b.0[0] / sy.abs() * sign, b.0[1] / sy.abs() * sign, b.0[2] / sy.abs() * sign, 0.0],
+                        [c.0[0] / sz.abs() * sign, c.0[1] / sz.abs() * sign, c.0[2] / sz.abs() * sign, 0.0],
+                        [0.0, 0.0, 0.0, 1.0],
+                    ],
+                }
+            } else {
+                m
+            };
             return Trs {
                 t: m.row3(3),
-                r: Quat::from_mat4_upper3x3(&m),
-                s: Vec3::new(m.row3(0).len(), m.row3(1).len(), m.row3(2).len()),
+                r: Quat::from_mat4_upper3x3(&rot_m),
+                s: Vec3::new(sx, sy, sz),
             };
         }
         Trs {
@@ -227,6 +255,26 @@ impl Trs {
         m.r[3][..3].copy_from_slice(&self.t.0);
         m
     }
+}
+
+/// Extract a proper world-space rotation from a composed TRS matrix, factoring out `-I` when
+/// `det < 0` so ancestor reflections and non-uniform scales stay synchronized with `pos`.
+fn world_rot_from_mat(m: &Mat4, fallback: Quat) -> Quat {
+    let (a, b, c) = (m.row3(0), m.row3(1), m.row3(2));
+    let (la, lb, lc) = (a.len(), b.len(), c.len());
+    if la < 1e-12 || lb < 1e-12 || lc < 1e-12 {
+        return fallback.normalize();
+    }
+    let sign = if a.dot(b.cross(c)) < 0.0 { -1.0 } else { 1.0 };
+    let r = Mat4 {
+        r: [
+            [a.0[0] / la * sign, a.0[1] / la * sign, a.0[2] / la * sign, 0.0],
+            [b.0[0] / lb * sign, b.0[1] / lb * sign, b.0[2] / lb * sign, 0.0],
+            [c.0[0] / lc * sign, c.0[1] / lc * sign, c.0[2] / lc * sign, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+    };
+    Quat::from_mat4_upper3x3(&r)
 }
 
 fn quat_xyzw([x, y, z, w]: [f64; 4]) -> Quat {
@@ -301,6 +349,62 @@ pub struct NodePose {
     pub rot: Quat,
 }
 
+/// Percent-decode a relative glTF buffer URI (e.g. `my%20clip.bin` or UTF-8 `%XX` escapes).
+pub(crate) fn decode_gltf_uri(uri: &str) -> Result<String> {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).with_context(|| format!("glTF buffer URI '{uri}' is not valid UTF-8"))
+}
+
+/// Inspect a `.gltf` file on disk and return resolved paths to all external non-`data:` `.bin`
+/// buffer URIs (percent-decoded relative to the glTF's directory) for preflight I/O protection.
+pub(crate) fn external_buffer_paths(gltf_path: &Path) -> Vec<PathBuf> {
+    #[derive(Deserialize)]
+    struct BufferUriOnly {
+        #[serde(default)]
+        uri: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct GltfBuffersOnly {
+        #[serde(default)]
+        buffers: Vec<BufferUriOnly>,
+    }
+    let Ok(text) = fs::read_to_string(gltf_path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<GltfBuffersOnly>(text.trim_start_matches('\u{feff}')) else {
+        return Vec::new();
+    };
+    let dir = gltf_path.parent().unwrap_or(Path::new(""));
+    doc.buffers
+        .iter()
+        .filter_map(|b| b.uri.as_deref())
+        .filter(|u| !u.starts_with("data:"))
+        .filter_map(|u| decode_gltf_uri(u).ok())
+        .map(|decoded| dir.join(decoded))
+        .collect()
+}
+
 /// Node hierarchy and animation clips of a `.gltf` file with external `.bin` buffers.
 #[derive(Debug, Clone)]
 pub struct GltfAsset {
@@ -333,7 +437,8 @@ impl GltfAsset {
                     .as_deref()
                     .filter(|u| !u.starts_with("data:"))
                     .with_context(|| format!("Buffer {i} is not an external .bin file"))?;
-                let file = dir.join(uri);
+                let decoded_uri = decode_gltf_uri(uri)?;
+                let file = dir.join(&decoded_uri);
                 let bytes = fs::read(&file)
                     .with_context(|| format!("Failed to read buffer {}", file.display()))?;
                 ensure!(
@@ -398,6 +503,68 @@ impl GltfAsset {
         self.names.iter().position(|n| n == name)
     }
 
+    /// Resolve a humanoid node name across Rigify `DEF-*`, Mixamo, VRM, Unreal, and Godot aliases.
+    #[cfg(test)]
+    fn find_humanoid_node(&self, candidates: &[&str]) -> Option<usize> {
+        self.find_humanoid_node_unclaimed(candidates, &HashSet::new())
+    }
+
+    /// Resolve a humanoid node name while skipping any glTF node already claimed by another slot
+    /// so distinct anatomical bones (e.g. `Spine1`/`Spine2`/`Chest`) never alias the same source node.
+    fn find_humanoid_node_unclaimed(
+        &self,
+        candidates: &[&str],
+        claimed: &HashSet<usize>,
+    ) -> Option<usize> {
+        // Pass 1: exact match in preference order (preserves Rigify `DEF-*` & canonical priority).
+        for &cand in candidates {
+            if let Some(idx) = self
+                .names
+                .iter()
+                .enumerate()
+                .find(|(i, n)| !claimed.contains(i) && n.as_str() == cand)
+                .map(|(i, _)| i)
+            {
+                return Some(idx);
+            }
+        }
+        // Pass 2: case-insensitive match on full name or suffix after ':' (e.g. `mixamorig1:Hips`).
+        for &cand in candidates {
+            if let Some(idx) = self
+                .names
+                .iter()
+                .enumerate()
+                .find(|(i, n)| {
+                    !claimed.contains(i)
+                        && (n.eq_ignore_ascii_case(cand)
+                            || n.rsplit(':')
+                                .next()
+                                .is_some_and(|tail| tail.eq_ignore_ascii_case(cand)))
+                })
+                .map(|(i, _)| i)
+            {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// Resolve a humanoid node name across tiered alias slices: each tier runs BOTH exact and
+    /// case-insensitive/colon-suffix passes before moving to the next fallback tier, so primary
+    /// aliases (e.g. mixed-case `Spine_03`) always beat lower-priority fallback aliases (`spine_02`).
+    fn find_humanoid_node_tiered(
+        &self,
+        tiers: &[&[&str]],
+        claimed: &HashSet<usize>,
+    ) -> Option<usize> {
+        for &candidates in tiers {
+            if let Some(idx) = self.find_humanoid_node_unclaimed(candidates, claimed) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     /// World pose of every node at rest.
     pub fn bind_pose(&self) -> &[NodePose] {
         &self.bind
@@ -414,20 +581,20 @@ impl GltfAsset {
 
     fn forward_kinematics(&self, locals: &[Trs]) -> Vec<NodePose> {
         let mut world = vec![Mat4::identity(); locals.len()];
-        let mut rot = vec![Quat::identity(); locals.len()];
+        let mut fallback_rot = vec![Quat::identity(); locals.len()];
         for &i in &self.order {
             let local = &locals[i];
-            (world[i], rot[i]) = match self.parents[i] {
-                Some(p) => (local.to_mat4().mul(&world[p]), rot[p].mul(local.r)),
+            (world[i], fallback_rot[i]) = match self.parents[i] {
+                Some(p) => (local.to_mat4().mul(&world[p]), fallback_rot[p].mul(local.r)),
                 None => (local.to_mat4(), local.r),
             };
         }
         world
             .iter()
-            .zip(rot)
-            .map(|(m, rot)| NodePose {
+            .zip(fallback_rot)
+            .map(|(m, fb)| NodePose {
                 pos: m.row3(3),
-                rot: rot.normalize(),
+                rot: world_rot_from_mat(m, fb),
             })
             .collect()
     }
@@ -496,29 +663,158 @@ fn read_clip(doc: &GltfJson, buffers: &[Vec<u8>], anim: &AnimationJson) -> Resul
 
 // ---- Retargeting ---------------------------------------------------------------------------
 
-const HIPS_NODE: &str = "DEF-hips";
-
-/// Rig joint name and glTF node of the unpaired slots. The pelvis is handled separately.
-const CORE_SLOTS: [(&str, &str); 5] = [
-    ("Spine1", "DEF-spine.001"),
-    ("Spine2", "DEF-spine.002"),
-    ("Chest", "DEF-spine.003"),
-    ("Neck", "DEF-neck"),
-    ("Head", "DEF-head"),
+const HIPS_ALIASES: &[&str] = &[
+    "DEF-hips",
+    "mixamorig:Hips",
+    "J_Bip_C_Hips",
+    "Hips",
+    "pelvis",
+    "Pelvis",
 ];
 
-/// Accepted rig joint names (`_L` / `_R` appended), glTF node (`.L` / `.R` appended), and whether
-/// the slot needs the A-pose -> T-pose offset.
-const SIDE_SLOTS: [(&[&str], &str, bool); 8] = [
-    (&["Shoulder"], "DEF-shoulder", false),
-    (&["UpperArm"], "DEF-upper_arm", true),
-    (&["LowerArm"], "DEF-forearm", true),
-    (&["Hand"], "DEF-hand", true),
-    (&["Thigh", "UpperLeg"], "DEF-thigh", false),
-    (&["Shin", "LowerLeg", "Calf"], "DEF-shin", false),
-    (&["Foot"], "DEF-foot", false),
-    (&["Toes", "Toe"], "DEF-toe", false),
+/// Rig joint name and tiered glTF node aliases (Rigify, Mixamo, VRM, UE, Godot, canonical APMI)
+/// of the unpaired slots. `Spine1` and `Chest` are resolved before optional `Spine2` with
+/// claimed-node tracking; `Chest` resolves all primary 3-bone/canonical aliases through BOTH exact
+/// and case-insensitive passes before falling back to 2-bone aliases so mixed-case `Spine_03`
+/// beats exact `spine_02` (`MED-10`/`M57`/`M4`).
+const CORE_SLOTS: [(&str, &[&[&str]], bool); 5] = [
+    (
+        "Spine1",
+        &[&[
+            "DEF-spine.001",
+            "mixamorig:Spine",
+            "J_Bip_C_Spine",
+            "spine_01",
+            "Spine",
+            "Spine1",
+        ]],
+        false,
+    ),
+    (
+        "Chest",
+        &[
+            // Tier 0: primary 3-bone upper-chest / canonical chest aliases
+            &[
+                "DEF-spine.003",
+                "mixamorig:Spine2",
+                "J_Bip_C_UpperChest",
+                "spine_03",
+                "UpperChest",
+                "Chest",
+                "Spine2",
+            ],
+            // Tier 1: 2-bone spine fallbacks (only when no Tier 0 node exists in any case)
+            &[
+                "J_Bip_C_Chest",
+                "spine_02",
+                "DEF-spine.002",
+                "mixamorig:Spine1",
+                "Spine1",
+            ],
+        ],
+        false,
+    ),
+    (
+        "Spine2",
+        &[&[
+            "DEF-spine.002",
+            "mixamorig:Spine1",
+            "J_Bip_C_Chest",
+            "spine_02",
+            "Spine2",
+            "Spine1",
+            "Chest",
+        ]],
+        true,
+    ),
+    (
+        "Neck",
+        &[&["DEF-neck", "mixamorig:Neck", "J_Bip_C_Neck", "neck_01", "Neck"]],
+        true,
+    ),
+    (
+        "Head",
+        &[&["DEF-head", "mixamorig:Head", "J_Bip_C_Head", "head", "Head"]],
+        false,
+    ),
 ];
+
+/// Accepted rig joint names (`_L` / `_R` appended), glTF aliases (Rigify, Mixamo, VRM, UE, Godot),
+/// whether the slot needs the A-pose -> T-pose offset, and whether it is optional on rigs that omit it.
+struct SideSlotSpec {
+    rig_names: &'static [&'static str],
+    left_nodes: &'static [&'static str],
+    right_nodes: &'static [&'static str],
+    is_arm: bool,
+    optional: bool,
+}
+
+const SIDE_SLOTS: [SideSlotSpec; 8] = [
+    SideSlotSpec {
+        rig_names: &["Shoulder"],
+        left_nodes: &["DEF-shoulder.L", "mixamorig:LeftShoulder", "J_Bip_L_Shoulder", "clavicle_l", "LeftShoulder", "Shoulder_L"],
+        right_nodes: &["DEF-shoulder.R", "mixamorig:RightShoulder", "J_Bip_R_Shoulder", "clavicle_r", "RightShoulder", "Shoulder_R"],
+        is_arm: false,
+        optional: true,
+    },
+    SideSlotSpec {
+        rig_names: &["UpperArm"],
+        left_nodes: &["DEF-upper_arm.L", "mixamorig:LeftArm", "J_Bip_L_UpperArm", "upperarm_l", "LeftUpperArm", "LeftArm", "UpperArm_L"],
+        right_nodes: &["DEF-upper_arm.R", "mixamorig:RightArm", "J_Bip_R_UpperArm", "upperarm_r", "RightUpperArm", "RightArm", "UpperArm_R"],
+        is_arm: true,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["LowerArm", "Forearm"],
+        left_nodes: &["DEF-forearm.L", "mixamorig:LeftForeArm", "J_Bip_L_LowerArm", "lowerarm_l", "LeftLowerArm", "LeftForeArm", "LowerArm_L"],
+        right_nodes: &["DEF-forearm.R", "mixamorig:RightForeArm", "J_Bip_R_LowerArm", "lowerarm_r", "RightLowerArm", "RightForeArm", "LowerArm_R"],
+        is_arm: true,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["Hand"],
+        left_nodes: &["DEF-hand.L", "mixamorig:LeftHand", "J_Bip_L_Hand", "hand_l", "LeftHand", "Hand_L"],
+        right_nodes: &["DEF-hand.R", "mixamorig:RightHand", "J_Bip_R_Hand", "hand_r", "RightHand", "Hand_R"],
+        is_arm: true,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["Thigh", "UpperLeg"],
+        left_nodes: &["DEF-thigh.L", "mixamorig:LeftUpLeg", "J_Bip_L_UpperLeg", "thigh_l", "LeftUpperLeg", "LeftUpLeg", "Thigh_L"],
+        right_nodes: &["DEF-thigh.R", "mixamorig:RightUpLeg", "J_Bip_R_UpperLeg", "thigh_r", "RightUpperLeg", "RightUpLeg", "Thigh_R"],
+        is_arm: false,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["Shin", "LowerLeg", "Calf"],
+        left_nodes: &["DEF-shin.L", "mixamorig:LeftLeg", "J_Bip_L_LowerLeg", "calf_l", "LeftLowerLeg", "LeftLeg", "Shin_L"],
+        right_nodes: &["DEF-shin.R", "mixamorig:RightLeg", "J_Bip_R_LowerLeg", "calf_r", "RightLowerLeg", "RightLeg", "Shin_R"],
+        is_arm: false,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["Foot"],
+        left_nodes: &["DEF-foot.L", "mixamorig:LeftFoot", "J_Bip_L_Foot", "foot_l", "LeftFoot", "Foot_L"],
+        right_nodes: &["DEF-foot.R", "mixamorig:RightFoot", "J_Bip_R_Foot", "foot_r", "RightFoot", "Foot_R"],
+        is_arm: false,
+        optional: false,
+    },
+    SideSlotSpec {
+        rig_names: &["Toes", "Toe"],
+        left_nodes: &["DEF-toe.L", "mixamorig:LeftToeBase", "J_Bip_L_ToeBase", "ball_l", "LeftToes", "LeftToe", "Toes_L"],
+        right_nodes: &["DEF-toe.R", "mixamorig:RightToeBase", "J_Bip_R_ToeBase", "ball_r", "RightToes", "RightToe", "Toes_R"],
+        is_arm: false,
+        optional: true,
+    },
+];
+
+/// Leader per follower bone from `rig.followers` (declarative `RigSpec` topology).
+pub(crate) fn rig_followers(rig: &RigSpec) -> HashMap<usize, usize> {
+    rig.followers
+        .iter()
+        .flat_map(|f| (f.first_bone..=f.last_bone).map(move |b| (b, f.leader_bone)))
+        .collect()
+}
 
 /// `S * R * S` with `S = diag(-1, 1, 1)`.
 fn mirror_x(q: Quat) -> Quat {
@@ -531,7 +827,7 @@ fn mirror_x(q: Quat) -> Quat {
 }
 
 /// Rest direction of a limb bone, straight down when its tail is unknown.
-pub(crate) fn limb_axis(limb: Option<&crate::rig::JointSpec>) -> Vec3 {
+pub(crate) fn limb_axis(limb: Option<&JointSpec>) -> Vec3 {
     let down = Vec3::new(0.0, -1.0, 0.0);
     limb.and_then(|j| j.rest_tail.map(|t| Vec3(t).sub(Vec3(j.rest_pivot))))
         .map_or(down, |v| v.normalize_or(down))
@@ -539,8 +835,13 @@ pub(crate) fn limb_axis(limb: Option<&crate::rig::JointSpec>) -> Vec3 {
 
 /// Rotation of a twist helper: swing-twist decomposition of `limb_parent^-1 * limb` about
 /// `axis_rest` that keeps 100% of the swing and takes only 50% of the axial twist.
+/// Guarded against 180-deg swing singularities (`d^2 + w^2 -> 0`) and 180-deg axial twist.
 pub(crate) fn halve_axial_twist(limb_parent: Quat, limb: Quat, axis_rest: Vec3) -> Quat {
-    let mut q_delta = limb_parent.conjugate().mul(limb);
+    let axis = axis_rest.normalize_or(Vec3::zero());
+    if axis == Vec3::zero() {
+        return limb.normalize();
+    }
+    let mut q_delta = limb_parent.conjugate().mul(limb).normalize();
     if q_delta.w < 0.0 {
         q_delta = Quat {
             x: -q_delta.x,
@@ -549,24 +850,16 @@ pub(crate) fn halve_axial_twist(limb_parent: Quat, limb: Quat, axis_rest: Vec3) 
             w: -q_delta.w,
         };
     }
-    let d = q_delta.x * axis_rest.0[0] + q_delta.y * axis_rest.0[1] + q_delta.z * axis_rest.0[2];
-    let twist_raw = Quat {
-        x: axis_rest.0[0] * d,
-        y: axis_rest.0[1] * d,
-        z: axis_rest.0[2] * d,
-        w: q_delta.w,
-    };
-    let n2 = twist_raw.x * twist_raw.x
-        + twist_raw.y * twist_raw.y
-        + twist_raw.z * twist_raw.z
-        + twist_raw.w * twist_raw.w;
-    let q_twist = if n2 > 1e-18 {
-        twist_raw.normalize()
-    } else {
-        Quat::identity()
-    };
-    let q_half_twist = Quat::identity().slerp(q_twist, 0.5);
-    limb.mul(q_half_twist.conjugate())
+    let d = q_delta.x * axis.0[0] + q_delta.y * axis.0[1] + q_delta.z * axis.0[2];
+    let n2 = d * d + q_delta.w * q_delta.w;
+    // Near a pure 180-deg swing orthogonal to `axis`, axial twist is undefined (d^2 + w^2 -> 0).
+    if !n2.is_finite() || n2 <= 1e-12 {
+        return limb.normalize();
+    }
+    // `twist_angle = 2 * atan2(d, w)`, so half-twist angle is directly `atan2(d, w)`.
+    // Using `from_axis_angle` avoids slerp division-by-sin near 180-deg axial twist.
+    let q_half_twist = Quat::from_axis_angle(axis, d.atan2(q_delta.w));
+    limb.mul(q_half_twist.conjugate()).normalize()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -634,29 +927,36 @@ impl GltfRetargeter {
         let pelvis = rig
             .pelvis_bone
             .or_else(|| joint_id("Pelvis"))
+            .or_else(|| joint_id("Hips"))
             .filter(|b| joints.contains_key(b))
             .with_context(|| format!("Rig '{}' has no pelvis joint", rig.name))?;
 
-        let mut slots = vec![(Some(pelvis), HIPS_NODE.to_string(), Quat::identity())];
-        for (joint, node) in CORE_SLOTS {
-            slots.push((joint_id(joint), node.to_string(), Quat::identity()));
+        let mut slots: Vec<(Option<usize>, Vec<&[&str]>, Quat, bool)> =
+            vec![(Some(pelvis), vec![HIPS_ALIASES], Quat::identity(), false)];
+        for (joint, alias_tiers, optional) in CORE_SLOTS {
+            slots.push((joint_id(joint), alias_tiers.to_vec(), Quat::identity(), optional));
         }
         // The rest arm points to (-cos a, -sin a) on the left and (cos a, -sin a) on the right.
         for (side, sign) in [("L", -1.0), ("R", 1.0)] {
             let z = Vec3::new(0.0, 0.0, 1.0);
             let arm_offset = Quat::from_axis_angle(z, sign * a_pose_deg.to_radians());
-            for (names, node, is_arm) in SIDE_SLOTS {
-                let bone = names.iter().find_map(|n| joint_id(&format!("{n}_{side}")));
-                let to_t_pose = if is_arm { arm_offset } else { Quat::identity() };
-                slots.push((bone, format!("{node}.{side}"), to_t_pose));
+            for slot in &SIDE_SLOTS {
+                let bone = slot.rig_names.iter().find_map(|n| joint_id(&format!("{n}_{side}")));
+                let to_t_pose = if slot.is_arm { arm_offset } else { Quat::identity() };
+                let aliases = if side == "L" { slot.left_nodes } else { slot.right_nodes };
+                slots.push((bone, vec![aliases], to_t_pose, slot.optional));
             }
         }
         let mut sources = HashMap::new();
-        for (bone, node_name, to_t_pose) in slots {
+        let mut claimed_nodes: HashSet<usize> = HashSet::new();
+        for (bone, alias_tiers, to_t_pose, optional) in slots {
             let Some(bone) = bone else { continue };
-            let node = asset
-                .node_index(&node_name)
-                .with_context(|| format!("glTF has no node '{node_name}'"))?;
+            let node = match asset.find_humanoid_node_tiered(&alias_tiers, &claimed_nodes) {
+                Some(n) => n,
+                None if optional => continue,
+                None => bail!("glTF has no unclaimed node matching any of {:?}", alias_tiers),
+            };
+            claimed_nodes.insert(node);
             let source = Source {
                 node,
                 bind_inv: asset.bind[node].rot.conjugate(),
@@ -665,14 +965,23 @@ impl GltfRetargeter {
             sources.insert(bone, source);
         }
 
-        // Same fallback as `PaletteTopology`: bones without a joint entry ride the pelvis.
+        // Same fallback as `PaletteTopology`: unjointed followers ride their leader, rest ride pelvis.
         let mut parents = rig.parent_table();
         let mut fixed: HashSet<usize> = successors(Some(pelvis), |&b| parents[b]).collect();
         fixed.extend(joints.keys());
+        let joint_parents: HashSet<usize> = rig.joints.iter().filter_map(|j| j.parent).collect();
+        let followers = rig_followers(rig);
         for (b, parent) in parents.iter_mut().enumerate() {
-            if !fixed.contains(&b) {
-                *parent = Some(pelvis);
+            if fixed.contains(&b) {
+                continue;
             }
+            // A bone that carries joints must not follow one of them; leader must be a known joint.
+            let leader = followers.get(&b).filter(|&&l| {
+                l < rig.canonical_bone_count
+                    && joints.contains_key(&l)
+                    && !joint_parents.contains(&b)
+            });
+            *parent = Some(leader.copied().unwrap_or(pelvis));
         }
 
         let springs: HashSet<usize> = rig
@@ -708,22 +1017,12 @@ impl GltfRetargeter {
                     parent: Some(parent),
                     pivot,
                 },
-                (None, Some(limb_parent)) => {
-                    let axis_rest = joints
-                        .get(&parent)
-                        .and_then(|pj| {
-                            pj.rest_tail
-                                .map(|t| Vec3(t).sub(Vec3(pj.rest_pivot)))
-                        })
-                        .map(|v| v.normalize_or(Vec3::new(0.0, -1.0, 0.0)))
-                        .unwrap_or(Vec3::new(0.0, -1.0, 0.0));
-                    Drive::Twist {
-                        limb: parent,
-                        limb_parent,
-                        axis_rest,
-                        pivot,
-                    }
-                }
+                (None, Some(limb_parent)) => Drive::Twist {
+                    limb: parent,
+                    limb_parent,
+                    axis_rest: limb_axis(joints.get(&parent).copied()),
+                    pivot,
+                },
                 (None, None) => Drive::Follow(parent),
             };
             drives.push((b, drive));
@@ -748,6 +1047,12 @@ impl GltfRetargeter {
 
     /// Rest -> object palette for one glTF pose. Every joint pivot stays attached to its parent.
     pub fn retarget_frame(&self, pose: &[NodePose]) -> Vec<Mat4> {
+        self.retarget_frame_airborne(pose, 0.0)
+    }
+
+    /// Like [`Self::retarget_frame`], but attenuates positive hips Y lift by `air_weight` (`0..=1`)
+    /// while airborne so root-animated jump clips do not double-count height on top of the root arc.
+    fn retarget_frame_airborne(&self, pose: &[NodePose], air_weight: f64) -> Vec<Mat4> {
         let mut palette = vec![Mat4::identity(); self.bone_count];
         let mut rot = vec![Quat::identity(); self.bone_count];
         for &(b, drive) in &self.drives {
@@ -760,7 +1065,7 @@ impl GltfRetargeter {
                     let q = source.rotation(pose);
                     let to = match parent {
                         Some(p) => palette[p].transform_point(pivot),
-                        None => pivot.add(self.hips_offset(pose)),
+                        None => pivot.add(self.hips_offset(pose, air_weight)),
                     };
                     (q, rigid_between(q, pivot, to))
                 }
@@ -780,12 +1085,17 @@ impl GltfRetargeter {
     }
 
     /// Hips motion since the bind pose, mirrored and scaled to the rig.
-    fn hips_offset(&self, pose: &[NodePose]) -> Vec3 {
+    fn hips_offset(&self, pose: &[NodePose], air_weight: f64) -> Vec3 {
         let [x, y, z] = pose[self.hips_node]
             .pos
             .sub(self.hips_bind)
             .mul_scalar(self.hips_scale)
             .0;
+        let y = if y > 0.0 && air_weight > 0.0 {
+            y * (1.0 - air_weight.clamp(0.0, 1.0))
+        } else {
+            y
+        };
         if self.lock_xz {
             Vec3::new(0.0, y, 0.0)
         } else {
@@ -807,9 +1117,13 @@ impl GltfRetargeter {
 // ---- Sequences -----------------------------------------------------------------------------
 
 fn frame_count(duration_sec: f64, fps: f64) -> Result<usize> {
+    ensure!(
+        duration_sec.is_finite() && duration_sec >= 0.0,
+        "Motion duration must be finite and >= 0 (got {duration_sec})"
+    );
     let n = (duration_sec * fps).round().max(1.0);
     ensure!(
-        n <= MAX_FRAMES as f64,
+        n.is_finite() && n <= MAX_FRAMES as f64,
         "Motion is too long ({n} frames, max {MAX_FRAMES})"
     );
     Ok(n as usize)
@@ -844,6 +1158,7 @@ pub fn build_gltf_clip_sequence(
                 dt: 1.0 / fps,
                 time_sec,
                 root: RootPose::identity(),
+                root_repaired: false,
                 palette: retargeter.retarget_frame(&pose),
                 is_party: rig.is_party,
             }
@@ -932,12 +1247,13 @@ impl<'a> Timeline<'a> {
         self.segments.last().map_or(0.0, |s| s.start + s.len)
     }
 
-    /// Returns the start time of the new segment. Empty segments are skipped.
+    /// Returns the start time of the new segment. Empty segments are skipped, and `start` is
+    /// clamped `>= prev.start` so `segments` stays sorted for `partition_point`.
     fn push(&mut self, clip: &'a AnimClip, len: f64, looped: bool) -> f64 {
-        let start = if self.segments.is_empty() {
-            0.0
+        let start = if let Some(prev) = self.segments.last() {
+            (prev.start + prev.len - self.blend).max(prev.start)
         } else {
-            self.end() - self.blend
+            0.0
         };
         if len > 0.0 {
             self.segments.push(Segment {
@@ -952,14 +1268,36 @@ impl<'a> Timeline<'a> {
 }
 
 /// `(time, world hips height)` over the whole clip.
-fn hips_curve(asset: &GltfAsset, clip: &AnimClip, hips_node: usize) -> Vec<(f64, f64)> {
+fn hips_curve(asset: &GltfAsset, clip: &AnimClip, hips_node: usize) -> Result<Vec<(f64, f64)>> {
+    ensure!(
+        clip.duration_sec.is_finite() && clip.duration_sec >= 0.0,
+        "Clip '{}' has invalid duration_sec ({})",
+        clip.name,
+        clip.duration_sec
+    );
+    let max_duration = MAX_HIPS_CURVE_STEPS as f64 / HIPS_CURVE_HZ;
+    ensure!(
+        clip.duration_sec <= max_duration,
+        "Clip '{}' duration {} s exceeds hips_curve limit ({:.2} s / {} samples)",
+        clip.name,
+        clip.duration_sec,
+        max_duration,
+        MAX_HIPS_CURVE_STEPS
+    );
+    ensure!(
+        hips_node < asset.rest.len(),
+        "Clip '{}': hips_node {} out of bounds ({} nodes)",
+        clip.name,
+        hips_node,
+        asset.rest.len()
+    );
     let steps = (clip.duration_sec * HIPS_CURVE_HZ).ceil().max(1.0) as usize;
-    (0..=steps)
+    Ok((0..=steps)
         .map(|i| {
             let t = clip.duration_sec * i as f64 / steps as f64;
             (t, asset.sample_pose(clip, t)[hips_node].pos.0[1])
         })
-        .collect()
+        .collect())
 }
 
 fn lowest(curve: &[(f64, f64)]) -> usize {
@@ -1006,12 +1344,19 @@ pub fn build_gltf_jump_sequence(
     let jump_loop = asset.clip("Jump_Loop")?;
     let jump_land = asset.clip("Jump_Land")?;
 
-    let takeoff = takeoff_time(&hips_curve(&asset, jump_start, retargeter.hips_node));
-    let touchdown = touchdown_time(&hips_curve(&asset, jump_land, retargeter.hips_node));
+    let takeoff = takeoff_time(&hips_curve(&asset, jump_start, retargeter.hips_node)?);
+    let touchdown = touchdown_time(&hips_curve(&asset, jump_land, retargeter.hips_node)?);
     // Segments of at least two crossfades never overlap more than pairwise.
+    // Include `jump_start.duration_sec` so `takeoff == 0.0` still clamps `blend` safely.
+    let jump_start_min = if takeoff > 0.0 {
+        takeoff.min(jump_start.duration_sec)
+    } else {
+        jump_start.duration_sec
+    };
     let blend = [
         config.idle_lead_sec,
-        takeoff,
+        jump_start_min,
+        jump_start.duration_sec,
         config.jump_loop_sec,
         jump_land.duration_sec,
         config.idle_tail_sec,
@@ -1023,7 +1368,7 @@ pub fn build_gltf_jump_sequence(
     let free_fall_sec = 2.0 * (2.0 * config.peak_height_m / GRAVITY).sqrt();
     let after_takeoff = (free_fall_sec - config.jump_loop_sec - touchdown + 2.0 * blend)
         .max(blend)
-        .min(jump_start.duration_sec - takeoff);
+        .min((jump_start.duration_sec - takeoff).max(0.0));
 
     let mut timeline = Timeline {
         segments: Vec::new(),
@@ -1043,34 +1388,42 @@ pub fn build_gltf_jump_sequence(
         timeline.push(idle, config.idle_tail_sec, true);
     }
 
-    let topo = PaletteTopology::new(rig);
-    let pose_at = |s: &Segment, t: f64| {
+    let topo = PaletteTopology::with_followers(rig);
+    let pose_at = |s: &Segment, t: f64, air_weight: f64| {
         let clip_time = s.clip.local_time(t - s.start, s.looped);
-        retargeter.retarget_frame(&asset.sample_pose(s.clip, clip_time))
+        retargeter.retarget_frame_airborne(&asset.sample_pose(s.clip, clip_time), air_weight)
     };
     let segments = &timeline.segments;
     Ok((0..frame_count(timeline.end(), config.fps)?)
         .map(|i| {
             let t = i as f64 / config.fps;
+            let (height, air_weight) = airborne
+                .iter()
+                .find(|&&(up, down)| up < t && t < down)
+                .map_or((0.0, 0.0), |&(up, down)| {
+                    let u = (t - up) / (down - up);
+                    let h = 4.0 * config.peak_height_m * u * (1.0 - u);
+                    let w = if config.peak_height_m > 0.0 {
+                        let ramp = blend.min(0.25 * (down - up)).max(1e-6);
+                        smoothstep((t - up) / ramp) * (1.0 - smoothstep((t - (down - ramp)) / ramp))
+                    } else {
+                        0.0
+                    };
+                    (h, w)
+                });
+
             let current = segments
                 .partition_point(|s| s.start <= t)
                 .saturating_sub(1);
             let segment = &segments[current];
-            let mut palette = pose_at(segment, t);
+            let mut palette = pose_at(segment, t, air_weight);
             let since = t - segment.start;
             if current > 0 && since < blend {
-                let previous = pose_at(&segments[current - 1], t);
+                let previous = pose_at(&segments[current - 1], t, air_weight);
                 palette = topo.interpolate(&previous, &palette, smoothstep(since / blend));
                 retargeter.apply_followers(&mut palette);
             }
 
-            let height = airborne
-                .iter()
-                .find(|&&(up, down)| up < t && t < down)
-                .map_or(0.0, |&(up, down)| {
-                    let u = (t - up) / (down - up);
-                    4.0 * config.peak_height_m * u * (1.0 - u)
-                });
             MotionFrame {
                 dt: 1.0 / config.fps,
                 time_sec: t,
@@ -1078,6 +1431,7 @@ pub fn build_gltf_jump_sequence(
                     world_pos: Vec3::new(0.0, height, 0.0),
                     ..RootPose::identity()
                 },
+                root_repaired: false,
                 palette,
                 is_party: rig.is_party,
             }
@@ -1480,5 +1834,452 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v15_gltf_fixes_reflection_aliases_singularity_and_followers() {
+        // 1. Declarative RigSpec.followers map follower ranges cleanly onto leaders.
+        let mut rig = RigSpec::example_humanoid();
+        rig.followers.push(crate::rig::FollowerRangeSpec {
+            first_bone: 35,
+            last_bone: 37,
+            leader_bone: 12,
+        });
+        let foll = rig_followers(&rig);
+        assert_eq!(foll.get(&35), Some(&12));
+        assert_eq!(foll.get(&37), Some(&12));
+        assert_eq!(foll.get(&38), None);
+
+        // 2. Reflected node.matrix roundtrips exactly through Trs::from_node -> to_mat4.
+        let mirror_node = NodeJson {
+            name: "mirrored".into(),
+            children: vec![],
+            translation: None,
+            rotation: None,
+            scale: None,
+            matrix: Some([
+                -1.0, 0.0, 0.0, 0.0,
+                0.0, 2.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                3.0, 4.0, 5.0, 1.0,
+            ]),
+        };
+        let trs = Trs::from_node(&mirror_node);
+        let back = trs.to_mat4();
+        let expected = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [3.0, 4.0, 5.0, 1.0],
+        ];
+        for i in 0..4 {
+            for j in 0..4 {
+                assert!((back.r[i][j] - expected[i][j]).abs() < 1e-9);
+            }
+        }
+
+        // 3. halve_axial_twist handles 180-deg swing singularity & 180-deg axial twist cleanly.
+        let axis = Vec3::new(0.0, -1.0, 0.0);
+        let swing_180 = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), std::f64::consts::PI);
+        let res_swing = halve_axial_twist(Quat::identity(), swing_180, axis);
+        assert!(res_swing.w.is_finite() && res_swing.x.is_finite());
+        assert!(res_swing.rotate_vec3(axis).sub(swing_180.rotate_vec3(axis)).len() < 1e-9);
+
+        let twist_180 = Quat::from_axis_angle(axis, std::f64::consts::PI);
+        let res_twist = halve_axial_twist(Quat::identity(), twist_180, axis);
+        assert!((res_twist.angle_rad() - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+
+        // 4. Mixamo / VRM / UE / Godot aliases resolve on find_humanoid_node.
+        let mock_asset = GltfAsset {
+            names: vec![
+                "mixamorig1:Hips".into(),
+                "J_Bip_L_UpperArm".into(),
+                "calf_r".into(),
+                "LeftToes".into(),
+            ],
+            parents: vec![None; 4],
+            order: vec![0, 1, 2, 3],
+            rest: vec![],
+            bind: vec![],
+            clips: vec![],
+        };
+        assert_eq!(mock_asset.find_humanoid_node(HIPS_ALIASES), Some(0));
+        assert_eq!(mock_asset.find_humanoid_node(SIDE_SLOTS[1].left_nodes), Some(1));
+        assert_eq!(mock_asset.find_humanoid_node(SIDE_SLOTS[5].right_nodes), Some(2));
+        assert_eq!(mock_asset.find_humanoid_node(SIDE_SLOTS[7].left_nodes), Some(3));
+    }
+
+    #[test]
+    fn core_slots_spine_aliases_map_uniquely_without_duplicating_nodes() {
+        let resolve_core = |names: &[&str]| -> HashMap<&'static str, usize> {
+            let n = names.len();
+            let asset = GltfAsset {
+                names: names.iter().map(|s| (*s).to_string()).collect(),
+                parents: vec![None; n],
+                order: (0..n).collect(),
+                rest: vec![],
+                bind: vec![],
+                clips: vec![],
+            };
+            let mut claimed = HashSet::new();
+            let mut out = HashMap::new();
+            if let Some(h) = asset.find_humanoid_node_unclaimed(HIPS_ALIASES, &claimed) {
+                claimed.insert(h);
+                out.insert("Pelvis", h);
+            }
+            for (slot, aliases, optional) in CORE_SLOTS {
+                match asset.find_humanoid_node_tiered(aliases, &claimed) {
+                    Some(idx) => {
+                        claimed.insert(idx);
+                        out.insert(slot, idx);
+                    }
+                    None if optional => {}
+                    None => panic!("failed to resolve {slot} on {names:?}"),
+                }
+            }
+            assert_eq!(
+                out.len(),
+                claimed.len(),
+                "duplicate node mapping on {names:?}: {out:?}"
+            );
+            out
+        };
+
+        // 1. Canonical APMI: Spine1 / Spine2 / Chest (H10/H-10 regression)
+        let canon = resolve_core(&["Pelvis", "Spine1", "Spine2", "Chest", "Neck", "Head"]);
+        assert_eq!(canon["Spine1"], 1);
+        assert_eq!(canon["Spine2"], 2);
+        assert_eq!(canon["Chest"], 3);
+
+        // 2. Numbered Mixamo: Spine / Spine1 / Spine2
+        let mixamo = resolve_core(&[
+            "mixamorig1:Hips",
+            "mixamorig1:Spine",
+            "mixamorig1:Spine1",
+            "mixamorig1:Spine2",
+            "mixamorig1:Neck",
+            "mixamorig1:Head",
+        ]);
+        assert_eq!(mixamo["Spine1"], 1);
+        assert_eq!(mixamo["Spine2"], 2);
+        assert_eq!(mixamo["Chest"], 3);
+
+        // 3. Bare Mixamo: Spine / Spine1 / Spine2
+        let bare_mixamo = resolve_core(&["Hips", "Spine", "Spine1", "Spine2", "Neck", "Head"]);
+        assert_eq!(bare_mixamo["Spine1"], 1);
+        assert_eq!(bare_mixamo["Spine2"], 2);
+        assert_eq!(bare_mixamo["Chest"], 3);
+
+        // 4. VRM 3-bone: Spine / Chest / UpperChest
+        let vrm = resolve_core(&[
+            "J_Bip_C_Hips",
+            "J_Bip_C_Spine",
+            "J_Bip_C_Chest",
+            "J_Bip_C_UpperChest",
+            "J_Bip_C_Neck",
+            "J_Bip_C_Head",
+        ]);
+        assert_eq!(vrm["Spine1"], 1);
+        assert_eq!(vrm["Spine2"], 2);
+        assert_eq!(vrm["Chest"], 3);
+
+        // 5. 2-bone Spine / Chest: optional Spine2 skipped cleanly (zero duplicate node)
+        let two_bone = resolve_core(&["Hips", "Spine", "Chest", "Head"]);
+        assert_eq!(two_bone["Spine1"], 1);
+        assert_eq!(two_bone["Chest"], 2);
+        assert!(!two_bone.contains_key("Spine2"));
+
+        // 6. MED-10/M57: 3-bone AND 2-bone VRM, UE, Rigify, and Mixamo skeletons.
+        // 3-bone UE / Rigify / Standard Mixamo preserve identical 3-bone mapping:
+        let ue3 = resolve_core(&["pelvis", "spine_01", "spine_02", "spine_03", "neck_01", "head"]);
+        assert_eq!((ue3["Spine1"], ue3["Spine2"], ue3["Chest"]), (1, 2, 3));
+
+        let rigify3 = resolve_core(&[
+            "DEF-hips",
+            "DEF-spine.001",
+            "DEF-spine.002",
+            "DEF-spine.003",
+            "DEF-neck",
+            "DEF-head",
+        ]);
+        assert_eq!((rigify3["Spine1"], rigify3["Spine2"], rigify3["Chest"]), (1, 2, 3));
+
+        let std_mixamo3 = resolve_core(&[
+            "mixamorig:Hips",
+            "mixamorig:Spine",
+            "mixamorig:Spine1",
+            "mixamorig:Spine2",
+            "mixamorig:Neck",
+            "mixamorig:Head",
+        ]);
+        assert_eq!(
+            (std_mixamo3["Spine1"], std_mixamo3["Spine2"], std_mixamo3["Chest"]),
+            (1, 2, 3)
+        );
+
+        // 2-bone VRM / UE / Rigify / Mixamo (standard, numbered, bare) resolve required Chest
+        // cleanly and skip optional Spine2 with zero duplicate node aliasing:
+        let vrm2 = resolve_core(&[
+            "J_Bip_C_Hips",
+            "J_Bip_C_Spine",
+            "J_Bip_C_Chest",
+            "J_Bip_C_Neck",
+            "J_Bip_C_Head",
+        ]);
+        assert_eq!((vrm2["Spine1"], vrm2["Chest"]), (1, 2));
+        assert!(!vrm2.contains_key("Spine2"));
+
+        let ue2 = resolve_core(&["pelvis", "spine_01", "spine_02", "neck_01", "head"]);
+        assert_eq!((ue2["Spine1"], ue2["Chest"]), (1, 2));
+        assert!(!ue2.contains_key("Spine2"));
+
+        let rigify2 = resolve_core(&[
+            "DEF-hips",
+            "DEF-spine.001",
+            "DEF-spine.002",
+            "DEF-neck",
+            "DEF-head",
+        ]);
+        assert_eq!((rigify2["Spine1"], rigify2["Chest"]), (1, 2));
+        assert!(!rigify2.contains_key("Spine2"));
+
+        let std_mixamo2 = resolve_core(&[
+            "mixamorig:Hips",
+            "mixamorig:Spine",
+            "mixamorig:Spine1",
+            "mixamorig:Neck",
+            "mixamorig:Head",
+        ]);
+        assert_eq!((std_mixamo2["Spine1"], std_mixamo2["Chest"]), (1, 2));
+        assert!(!std_mixamo2.contains_key("Spine2"));
+
+        let num_mixamo2 = resolve_core(&[
+            "mixamorig1:Hips",
+            "mixamorig1:Spine",
+            "mixamorig1:Spine1",
+            "mixamorig1:Neck",
+            "mixamorig1:Head",
+        ]);
+        assert_eq!((num_mixamo2["Spine1"], num_mixamo2["Chest"]), (1, 2));
+        assert!(!num_mixamo2.contains_key("Spine2"));
+
+        let bare_mixamo2 = resolve_core(&["Hips", "Spine", "Spine1", "Neck", "Head"]);
+        assert_eq!((bare_mixamo2["Spine1"], bare_mixamo2["Chest"]), (1, 2));
+        assert!(!bare_mixamo2.contains_key("Spine2"));
+    }
+
+    #[test]
+    fn retargeter_accepts_2bone_vrm_ue_rigify_and_mixamo_rigs() {
+        let rig = RigSpec {
+            name: "minimal_3spine_rig".into(),
+            canonical_bone_count: 5,
+            pelvis_bone: Some(0),
+            chest_bone: Some(3),
+            head_bone: Some(4),
+            is_party: false,
+            joints: vec![
+                JointSpec {
+                    id: 0,
+                    name: "Pelvis".into(),
+                    parent: None,
+                    rest_pivot: [0.0, 0.9, 0.0],
+                    rest_tail: Some([0.0, 1.0, 0.0]),
+                },
+                JointSpec {
+                    id: 1,
+                    name: "Spine1".into(),
+                    parent: Some(0),
+                    rest_pivot: [0.0, 1.0, 0.0],
+                    rest_tail: Some([0.0, 1.1, 0.0]),
+                },
+                JointSpec {
+                    id: 2,
+                    name: "Spine2".into(),
+                    parent: Some(1),
+                    rest_pivot: [0.0, 1.1, 0.0],
+                    rest_tail: Some([0.0, 1.2, 0.0]),
+                },
+                JointSpec {
+                    id: 3,
+                    name: "Chest".into(),
+                    parent: Some(2),
+                    rest_pivot: [0.0, 1.2, 0.0],
+                    rest_tail: Some([0.0, 1.35, 0.0]),
+                },
+                JointSpec {
+                    id: 4,
+                    name: "Head".into(),
+                    parent: Some(3),
+                    rest_pivot: [0.0, 1.4, 0.0],
+                    rest_tail: Some([0.0, 1.6, 0.0]),
+                },
+            ],
+            parts: vec![],
+            chains: vec![],
+            colliders: vec![],
+            followers: vec![],
+        };
+
+        let make_asset = |names: &[&str]| {
+            let n = names.len();
+            let rest: Vec<Trs> = (0..n)
+                .map(|i| Trs {
+                    t: Vec3::new(0.0, if i == 0 { 0.9 } else { 0.15 }, 0.0),
+                    r: Quat::identity(),
+                    s: Vec3::new(1.0, 1.0, 1.0),
+                })
+                .collect();
+            let parents: Vec<Option<usize>> = (0..n)
+                .map(|i| if i == 0 { None } else { Some(i - 1) })
+                .collect();
+            let mut asset = GltfAsset {
+                names: names.iter().map(|s| (*s).to_string()).collect(),
+                parents,
+                order: (0..n).collect(),
+                rest,
+                bind: vec![],
+                clips: vec![],
+            };
+            asset.bind = asset.forward_kinematics(&asset.rest);
+            asset
+        };
+
+        for names in [
+            &["J_Bip_C_Hips", "J_Bip_C_Spine", "J_Bip_C_Chest", "J_Bip_C_Head"][..],
+            &["pelvis", "spine_01", "spine_02", "head"][..],
+            &["DEF-hips", "DEF-spine.001", "DEF-spine.002", "DEF-head"][..],
+            &["mixamorig:Hips", "mixamorig:Spine", "mixamorig:Spine1", "mixamorig:Head"][..],
+            &["mixamorig1:Hips", "mixamorig1:Spine", "mixamorig1:Spine1", "mixamorig1:Head"][..],
+        ] {
+            let asset = make_asset(names);
+            let ret = GltfRetargeter::new(&asset, &rig, DEFAULT_A_POSE_DEG, true)
+                .unwrap_or_else(|e| panic!("2-bone retarget failed for {names:?}: {e}"));
+            let palette = ret.retarget_frame(asset.bind_pose());
+            assert_eq!(palette.len(), 5);
+            assert_rigid(&palette, names[0]);
+            assert_joints_attached(&palette, &rig, names[0]);
+        }
+    }
+
+    #[test]
+    fn hips_curve_rejects_corrupt_and_extreme_clip_durations() {
+        let rest = vec![Trs {
+            t: Vec3::new(0.0, 0.9, 0.0),
+            r: Quat::identity(),
+            s: Vec3::new(1.0, 1.0, 1.0),
+        }];
+        let mut asset = GltfAsset {
+            names: vec!["Hips".into()],
+            parents: vec![None],
+            order: vec![0],
+            rest,
+            bind: vec![],
+            clips: vec![],
+        };
+        asset.bind = asset.forward_kinematics(&asset.rest);
+
+        let clip_with_duration = |d: f64| AnimClip {
+            name: "synthetic".into(),
+            duration_sec: d,
+            channels: vec![],
+        };
+
+        // M62: corrupt / extreme durations must return Err BEFORE allocation (no usize::MAX OOM).
+        let over_limit = (MAX_HIPS_CURVE_STEPS as f64 / HIPS_CURVE_HZ) + 1.0;
+        for bad in [1e20, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.5, over_limit] {
+            assert!(
+                hips_curve(&asset, &clip_with_duration(bad), 0).is_err(),
+                "expected hips_curve to reject duration_sec={bad}"
+            );
+        }
+
+        // Valid zero-length and normal clips succeed cleanly.
+        let zero = hips_curve(&asset, &clip_with_duration(0.0), 0).unwrap();
+        assert_eq!(zero.len(), 2);
+        let one_sec = hips_curve(&asset, &clip_with_duration(1.0), 0).unwrap();
+        assert_eq!(one_sec.len(), 121);
+        assert!((one_sec[0].1 - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mixed_case_spine_03_beats_exact_spine_02_for_chest_and_uri_percent_decodes() {
+        // M4: Mixed-case `Spine_03` must win Chest over exact fallback `spine_02`.
+        let names = ["pelvis", "spine_01", "spine_02", "Spine_03", "head"];
+        let n = names.len();
+        let rest: Vec<Trs> = (0..n)
+            .map(|i| Trs {
+                t: Vec3::new(0.0, if i == 0 { 0.9 } else { 0.15 }, 0.0),
+                r: Quat::identity(),
+                s: Vec3::new(1.0, 1.0, 1.0),
+            })
+            .collect();
+        let parents: Vec<Option<usize>> = (0..n)
+            .map(|i| if i == 0 { None } else { Some(i - 1) })
+            .collect();
+        let mut asset = GltfAsset {
+            names: names.iter().map(|s| (*s).to_string()).collect(),
+            parents,
+            order: (0..n).collect(),
+            rest,
+            bind: vec![],
+            clips: vec![],
+        };
+        asset.bind = asset.forward_kinematics(&asset.rest);
+
+        let rig = RigSpec {
+            name: "ue_mixed_case_3bone".into(),
+            canonical_bone_count: 5,
+            is_party: false,
+            pelvis_bone: Some(0),
+            chest_bone: Some(3),
+            head_bone: Some(4),
+            joints: vec![
+                JointSpec { id: 0, name: "Pelvis".into(), parent: None, rest_pivot: [0.0, 0.9, 0.0], rest_tail: None },
+                JointSpec { id: 1, name: "Spine1".into(), parent: Some(0), rest_pivot: [0.0, 1.0, 0.0], rest_tail: None },
+                JointSpec { id: 2, name: "Spine2".into(), parent: Some(1), rest_pivot: [0.0, 1.15, 0.0], rest_tail: None },
+                JointSpec { id: 3, name: "Chest".into(), parent: Some(2), rest_pivot: [0.0, 1.3, 0.0], rest_tail: None },
+                JointSpec { id: 4, name: "Head".into(), parent: Some(3), rest_pivot: [0.0, 1.45, 0.0], rest_tail: None },
+            ],
+            parts: vec![],
+            chains: vec![],
+            colliders: vec![],
+            followers: vec![],
+        };
+
+        let ret = GltfRetargeter::new(&asset, &rig, DEFAULT_A_POSE_DEG, true).unwrap();
+        let find_source = |bone_id: usize| {
+            ret.drives.iter().find_map(|&(b, d)| {
+                if b == bone_id {
+                    match d {
+                        Drive::Animated { source, .. } => Some(source.node),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(find_source(1), Some(1), "Spine1 -> spine_01");
+        assert_eq!(find_source(2), Some(2), "Spine2 -> spine_02");
+        assert_eq!(find_source(3), Some(3), "Chest -> mixed-case Spine_03, NOT exact spine_02");
+
+        // R3-01: percent-decoding for external glTF .bin buffer URIs (spaces + UTF-8)
+        assert_eq!(decode_gltf_uri("my%20clip%20%ED%85%8C%EC%8A%A4%ED%8A%B8.bin").unwrap(), "my clip 테스트.bin");
+        let tmp = std::env::temp_dir().join(format!("apmi_gltf_uri_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let bin_path = tmp.join("my anim.bin");
+        let gltf_path = tmp.join("clip.gltf");
+        fs::write(&bin_path, vec![0u8; 16]).unwrap();
+        fs::write(
+            &gltf_path,
+            r#"{"asset":{"version":"2.0"},"buffers":[{"uri":"my%20anim.bin","byteLength":16}],"nodes":[{"name":"Hips"}],"animations":[]}"#,
+        )
+        .unwrap();
+        let loaded = GltfAsset::load(&gltf_path).unwrap();
+        assert_eq!(loaded.node_index("Hips"), Some(0));
+        let ext_bufs = external_buffer_paths(&gltf_path);
+        assert_eq!(ext_bufs, vec![bin_path]);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

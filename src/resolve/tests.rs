@@ -191,3 +191,118 @@ fn all_half_encodings_match_cpu_sanitization() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn transparent_bg_ssaa2x_and_translucent_preserve_premul_without_bg_bleed() -> Result<()> {
+    use crate::{build_preset_post_params, readback_hdr_rgba_with_alpha, tonemap_rows, LightingPreset, TonemapMode};
+    let mut dx = Dx11Renderer::new()?;
+
+    let mut scene: SceneSpec = serde_json::from_value(serde_json::json!({
+        "width": 2,
+        "height": 1,
+        "clear_color": [0.0, 0.8, 0.9, 1.0],
+        "transparent_bg": true,
+        "exposure": 1.0,
+        "draws": []
+    }))
+    .unwrap();
+
+    // 4x2 SSAA2x source (2x1 output):
+    // Pixel (0,0): 1 red covered sample (1,0,0,1) + 3 transparent bg samples (0,0,0,0) -> (0.25,0,0,0.25)
+    // Pixel (1,0): 4 samples of 25%-opaque translucent red (0.25,0,0,0.25) -> (0.25,0,0,0.25)
+    let f16_0 = 0x0000u16;
+    let f16_q = 0x3400u16; // 0.25
+    let f16_1 = 0x3c00u16; // 1.0
+    let src_data: Vec<[u16; 4]> = vec![
+        // row 0: px0(0,0), px0(1,0), px1(0,0), px1(1,0)
+        [f16_1, f16_0, f16_0, f16_1],
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_q, f16_0, f16_0, f16_q],
+        [f16_q, f16_0, f16_0, f16_q],
+        // row 1: px0(0,1), px0(1,1), px1(0,1), px1(1,1)
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_q, f16_0, f16_0, f16_q],
+        [f16_q, f16_0, f16_0, f16_q],
+    ];
+    let src = texture(&dx, 4, 2, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?;
+    unsafe {
+        dx.ctx
+            .UpdateSubresource(&src, 0, None, src_data.as_ptr().cast(), 4 * 8, 0);
+    }
+
+    // GPU resolve2 must match CPU premultiplied resolve
+    let pass = Resolver::new(&dx, 2, 1, AaMode::Ssaa2x, false)?;
+    pass.sample(&dx, &src, &scene, 0, 1)?;
+    let gpu_hdr = pass.pixels(&dx)?;
+    let cpu_raw = unsafe { readback_hdr_rgba_with_alpha(&dx, &src, 4, 2, &scene.clear_color, true)? };
+    let cpu_hdr = downsample_box_linear(&cpu_raw, 2, 1, 2);
+    assert_eq!(gpu_hdr, cpu_hdr);
+    assert_eq!(gpu_hdr[0], [0.25, 0.0, 0.0, 0.25]);
+    assert_eq!(gpu_hdr[1], [0.25, 0.0, 0.0, 0.25]);
+
+    // CPU sRGB tonemap produces exact (255, 0, 0, 64) for both pixels (zero bg bleed!)
+    let srgb_rgba = tonemap_rows(&gpu_hdr, 2, 1, false, 1.0, TonemapMode::Srgb, true);
+    assert_eq!(&srgb_rgba[0..4], &[255, 0, 0, 64]);
+    assert_eq!(&srgb_rgba[4..8], &[255, 0, 0, 64]);
+
+    // GPU Ingame Post (bloom + UberPost) un-premultiplies before tonemap/LUT/sRGB and preserves alpha=64
+    let params = build_preset_post_params(LightingPreset::Day, 1.0, 0.0, false);
+    let stage = texture(&dx, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, true)?;
+    dx.enqueue_post_with_alpha(&pass.color_srv(), 2, 1, &params, true, &stage)?;
+    let post_rgba = crate::output::read_rgba(&dx, &stage, 2, 1)?;
+    // Un-premultiplied (1, 0, 0) stays vivid red with alpha ~64 (not darkened 4x and not 255!)
+    assert!(post_rgba[0] > 200 && post_rgba[1] < 80 && post_rgba[2] < 80, "px0={:?}", &post_rgba[0..4]);
+    assert!((post_rgba[3] as i32 - 64).abs() <= 1, "px0 alpha={}", post_rgba[3]);
+    assert_eq!(&post_rgba[0..4], &post_rgba[4..8]);
+
+    // Opaque mode (transparent_bg=false) with same buffer must stay unchanged (alpha forced 255)
+    scene.transparent_bg = false;
+    dx.enqueue_post_with_alpha(&pass.color_srv(), 2, 1, &params, false, &stage)?;
+    let opaque_rgba = crate::output::read_rgba(&dx, &stage, 2, 1)?;
+    assert_eq!(opaque_rgba[3], 255);
+    assert_eq!(opaque_rgba[7], 255);
+
+    // M29: With bloom enabled (scale=1.0) and transparent_bg=true, transparent background
+    // pixels stay exact (0, 0, 0, 0) with zero clear_color bloom bleed.
+    scene.transparent_bg = true;
+    let bloom_params = build_preset_post_params(LightingPreset::Day, 1.0, 1.0, false);
+    let bg_src_data: Vec<[u16; 4]> = vec![
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_1, f16_0, f16_0, f16_1],
+        [f16_1, f16_0, f16_0, f16_1],
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_0, f16_0, f16_0, f16_0],
+        [f16_1, f16_0, f16_0, f16_1],
+        [f16_1, f16_0, f16_0, f16_1],
+    ];
+    unsafe {
+        dx.ctx
+            .UpdateSubresource(&src, 0, None, bg_src_data.as_ptr().cast(), 4 * 8, 0);
+    }
+    pass.sample(&dx, &src, &scene, 0, 1)?;
+    dx.enqueue_post_with_alpha(&pass.color_srv(), 2, 1, &bloom_params, true, &stage)?;
+    let bloom_rgba = crate::output::read_rgba(&dx, &stage, 2, 1)?;
+    assert_eq!(&bloom_rgba[0..4], &[0, 0, 0, 0], "transparent bg must have zero bloom/rgb bleed");
+
+    // GPU TAA with transparent_bg=true: 1 covered red frame + 3 transparent bg frames -> (0.25,0,0,0.25)
+    if doubles(&dx, true) {
+        let taa = Resolver::new(&dx, 2, 1, AaMode::Taa, false)?;
+        let taa_src = texture(&dx, 2, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, false)?;
+        let frame_hit: [[u16; 4]; 2] = [[f16_1, f16_0, f16_0, f16_1], [f16_q, f16_0, f16_0, f16_q]];
+        let frame_bg: [[u16; 4]; 2] = [[f16_0, f16_0, f16_0, f16_0], [f16_q, f16_0, f16_0, f16_q]];
+        for f in 0..4u32 {
+            let data = if f == 0 { &frame_hit } else { &frame_bg };
+            unsafe {
+                dx.ctx
+                    .UpdateSubresource(&taa_src, 0, None, data.as_ptr().cast(), 2 * 8, 0);
+            }
+            taa.sample(&dx, &taa_src, &scene, f, 4)?;
+        }
+        let taa_px = taa.pixels(&dx)?;
+        assert!((taa_px[0][0] - 0.25).abs() < 1e-5 && taa_px[0][1].abs() < 1e-5 && (taa_px[0][3] - 0.25).abs() < 1e-5, "taa px0={:?}", taa_px[0]);
+        assert!((taa_px[1][0] - 0.25).abs() < 1e-5 && (taa_px[1][3] - 0.25).abs() < 1e-5, "taa px1={:?}", taa_px[1]);
+    }
+    Ok(())
+}

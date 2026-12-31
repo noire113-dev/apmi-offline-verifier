@@ -68,10 +68,12 @@ fn main() {
         compile("ingame_post", entry, entry, true);
     }
     compile("sanitize_hdr", "main", "sanitize_hdr", true);
+    compile("stamp_opaque_alpha", "main", "stamp_opaque_alpha", true);
+    compile("depth_copy", "main", "depth_copy", true);
     for entry in ["resolve1", "resolve2", "resolve4", "statistics", "temporal"] {
         compile("resolve", entry, entry, true);
     }
     for shader in ["skin4", "skin8"] {
-        compile(shader, "main", shader, false);
+        compile(shader, "main", shader, true);
     }
 }

@@ -26,6 +26,10 @@ pub struct DdsImage<'a> {
     pub array_size: u32,
     /// True for cubemaps / cubemap arrays (`slice_count = array_size * 6`).
     pub is_cube: bool,
+    /// True for DX10 `D3D10_RESOURCE_DIMENSION_TEXTURE1D` (`resourceDimension == 2`).
+    pub is_1d: bool,
+    /// True for legacy 32-bit `R8G8B8X8` (`a_mask == 0`), where alpha byte must be forced to `0xFF` on upload.
+    pub fill_opaque_alpha: bool,
     /// Subresources in D3D11 slice-major order: `slice * mip_count + mip`.
     pub mips: Vec<DdsMip<'a>>,
 }
@@ -312,6 +316,8 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
 
     let mut is_dx10 = false;
     let mut is_cube = false;
+    let mut is_1d = false;
+    let mut fill_opaque_alpha = false;
     let mut array_size = 1u32;
 
     let (mut format, data_off) = if (pf_flags & DDPF_FOURCC) != 0 && fourcc == b"DX10" {
@@ -330,8 +336,37 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
                 path.display()
             );
         }
+        is_1d = res_dim == 2;
         is_cube = (misc_flag & DDS_RESOURCE_MISC_TEXTURECUBE) != 0;
-        array_size = arr.max(1);
+        if is_1d && is_cube {
+            bail!(
+                "Invalid DX10 1D DDS with TEXTURECUBE flag in {}",
+                path.display()
+            );
+        }
+        if is_1d && height != 1 {
+            bail!(
+                "Invalid DX10 1D DDS height={} (expected 1) in {}",
+                height,
+                path.display()
+            );
+        }
+        if arr == 0 || arr > 2048 {
+            bail!(
+                "Invalid DX10 DDS arraySize={} (must be in 1..=2048) in {}",
+                arr,
+                path.display()
+            );
+        }
+        if is_cube && arr.saturating_mul(6) > 2048 {
+            bail!(
+                "Invalid DX10 cubemap arraySize={} ({} faces exceeds D3D11 limit 2048) in {}",
+                arr,
+                arr.saturating_mul(6),
+                path.display()
+            );
+        }
+        array_size = arr;
         (dxgi, 148usize)
     } else if (pf_flags & DDPF_FOURCC) != 0 {
         let fmt = match fourcc {
@@ -362,8 +397,17 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
         (fmt, 128usize)
     } else if rgb_bits == 32 {
         let fmt = match (r_mask, g_mask, b_mask, a_mask) {
-            (0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000)
-            | (0x000000FF, 0x0000FF00, 0x00FF0000, 0) => DXGI_FORMAT_R8G8B8A8_UNORM,
+            (0x000000FF, 0x0000FF00, 0x00FF0000, 0xFF000000) => {
+                if (pf_flags & DDPF_BUMPDUDV) != 0 {
+                    DXGI_FORMAT_R8G8B8A8_SNORM
+                } else {
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                }
+            }
+            (0x000000FF, 0x0000FF00, 0x00FF0000, 0) => {
+                fill_opaque_alpha = true;
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            }
             (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000) => DXGI_FORMAT_B8G8R8A8_UNORM,
             (0x00FF0000, 0x0000FF00, 0x000000FF, 0) => DXGI_FORMAT_B8G8R8X8_UNORM,
             (0x0000FFFF, 0xFFFF0000, 0, 0) => {
@@ -375,8 +419,15 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
             }
             (0x000003FF, 0x000FFC00, 0x3FF00000, 0xC0000000) => DXGI_FORMAT_R10G10B10A2_UNORM,
             (0xFFFFFFFF, 0, 0, 0) => DXGI_FORMAT_R32_FLOAT,
-            _ if r_mask == 0x00FF0000 => DXGI_FORMAT_B8G8R8A8_UNORM,
-            _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+            _ => bail!(
+                "Unsupported 32-bit legacy DDS pixel format (pf=0x{:x} R=0x{:x} G=0x{:x} B=0x{:x} A=0x{:x}) in {}",
+                pf_flags,
+                r_mask,
+                g_mask,
+                b_mask,
+                a_mask,
+                path.display()
+            ),
         };
         (fmt, 128usize)
     } else if rgb_bits == 16 {
@@ -445,16 +496,30 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
         }
     }
 
-    if bc_block_bytes(format).is_some() && (width % 4 != 0 || height % 4 != 0) {
-        bail!(
-            "BC DDS top-level dimensions {}x{} must be multiples of 4 in {}",
-            width,
-            height,
-            path.display()
-        );
+    if bc_block_bytes(format).is_some() {
+        if is_1d {
+            bail!(
+                "Block-compressed 1D DDS ({:?}) is unsupported in D3D11: {}",
+                format,
+                path.display()
+            );
+        }
+        if width % 4 != 0 || height % 4 != 0 {
+            bail!(
+                "BC DDS top-level dimensions {}x{} must be multiples of 4 in {}",
+                width,
+                height,
+                path.display()
+            );
+        }
     }
 
-    let (res_format, srv_format) = resolve_resource_and_srv_format(format);
+    let (res_format, mut srv_format) = resolve_resource_and_srv_format(format);
+    // Honor !S!= and _SRGB filename hints for DX10 *_TYPELESS DDS textures
+    // (explicit DX10 *_UNORM headers remain untouched).
+    if is_dx10 && is_typeless_format(format) && has_srgb_filename_hint(path) {
+        srv_format = apply_srgb_override(srv_format, true);
+    }
     let slice_count = array_size
         .checked_mul(if is_cube { 6 } else { 1 })
         .context("DDS slice_count overflow")?;
@@ -543,6 +608,8 @@ pub fn parse_dds_bytes<'a>(bytes: &'a [u8], path: &Path) -> Result<DdsImage<'a>>
         mip_count,
         array_size,
         is_cube,
+        is_1d,
+        fill_opaque_alpha,
         mips,
     })
 }
@@ -615,10 +682,84 @@ mod tests {
         a.resize(148 + 4 * 16, 0x22);
         let aimg = parse_dds_bytes(&a, Path::new("arr_SRGB.dds")).unwrap();
         assert!(!aimg.is_cube);
+        assert!(!aimg.is_1d);
         assert_eq!(aimg.array_size, 4);
         assert_eq!(aimg.format, DXGI_FORMAT_BC7_TYPELESS);
-        assert_eq!(aimg.srv_format, DXGI_FORMAT_BC7_UNORM);
+        assert_eq!(aimg.srv_format, DXGI_FORMAT_BC7_UNORM_SRGB);
         assert_eq!(aimg.mips.len(), 4);
+
+        // Without _SRGB/!S!= hint, DX10 *_TYPELESS defaults to linear *_UNORM SRV
+        let aimg_lin = parse_dds_bytes(&a, Path::new("arr.dds")).unwrap();
+        assert_eq!(aimg_lin.format, DXGI_FORMAT_BC7_TYPELESS);
+        assert_eq!(aimg_lin.srv_format, DXGI_FORMAT_BC7_UNORM);
+    }
+
+    #[test]
+    fn dx10_typeless_honors_srgb_hints_and_validates_1d_and_array_size() {
+        for (typeless, expected_srgb) in [
+            (DXGI_FORMAT_BC1_TYPELESS, DXGI_FORMAT_BC1_UNORM_SRGB),
+            (DXGI_FORMAT_BC2_TYPELESS, DXGI_FORMAT_BC2_UNORM_SRGB),
+            (DXGI_FORMAT_BC3_TYPELESS, DXGI_FORMAT_BC3_UNORM_SRGB),
+            (DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM_SRGB),
+            (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+            (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+        ] {
+            let mut b = make_base_header(4, 4, 1, 0x4, b"DX10");
+            append_dx10(&mut b, typeless, 3, 0, 1);
+            b.resize(148 + 4 * 4 * 4, 0);
+            let img = parse_dds_bytes(&b, Path::new("!S!=albedo.dds")).unwrap();
+            assert_eq!(img.format, typeless);
+            assert_eq!(img.srv_format, expected_srgb);
+        }
+
+        // Valid DX10 1D DDS (height == 1, uncompressed)
+        let mut d1 = make_base_header(16, 1, 1, 0x4, b"DX10");
+        append_dx10(&mut d1, DXGI_FORMAT_R16_FLOAT, 2, 0, 1);
+        d1.resize(148 + 16 * 2, 0);
+        let img1d = parse_dds_bytes(&d1, Path::new("lut1d.dds")).unwrap();
+        assert!(img1d.is_1d);
+        assert_eq!(img1d.width, 16);
+        assert_eq!(img1d.height, 1);
+
+        // Reject invalid 1D (height > 1), arraySize == 0, and arraySize > 2048
+        let mut bad1d = make_base_header(16, 4, 1, 0x4, b"DX10");
+        append_dx10(&mut bad1d, DXGI_FORMAT_R8G8B8A8_UNORM, 2, 0, 1);
+        bad1d.resize(148 + 16 * 4 * 4, 0);
+        assert!(parse_dds_bytes(&bad1d, Path::new("bad1d.dds")).is_err());
+
+        let mut arr0 = make_base_header(4, 4, 1, 0x4, b"DX10");
+        append_dx10(&mut arr0, DXGI_FORMAT_R8G8B8A8_UNORM, 3, 0, 0);
+        arr0.resize(148 + 64, 0);
+        assert!(parse_dds_bytes(&arr0, Path::new("arr0.dds")).is_err());
+
+        let mut arr_hi = make_base_header(4, 4, 1, 0x4, b"DX10");
+        append_dx10(&mut arr_hi, DXGI_FORMAT_R8G8B8A8_UNORM, 3, 0, 2049);
+        arr_hi.resize(148 + 64, 0);
+        assert!(parse_dds_bytes(&arr_hi, Path::new("arr_hi.dds")).is_err());
+    }
+
+    #[test]
+    fn legacy_32bit_rgbx_sets_fill_opaque_and_unknown_rejected() {
+        let mut rgbx = make_base_header(2, 2, 1, 0x40, b"\0\0\0\0");
+        rgbx[88..92].copy_from_slice(&32u32.to_le_bytes());
+        rgbx[92..96].copy_from_slice(&0x000000FFu32.to_le_bytes());
+        rgbx[96..100].copy_from_slice(&0x0000FF00u32.to_le_bytes());
+        rgbx[100..104].copy_from_slice(&0x00FF0000u32.to_le_bytes());
+        rgbx[104..108].copy_from_slice(&0u32.to_le_bytes());
+        rgbx.resize(128 + 16, 0);
+        let img = parse_dds_bytes(&rgbx, Path::new("rgbx.dds")).unwrap();
+        assert_eq!(img.format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(img.fill_opaque_alpha);
+
+        // Unknown 32-bit bitmask must fail instead of silent RGBA8 fallback
+        let mut unk = make_base_header(2, 2, 1, 0x40, b"\0\0\0\0");
+        unk[88..92].copy_from_slice(&32u32.to_le_bytes());
+        unk[92..96].copy_from_slice(&0x3FF00000u32.to_le_bytes());
+        unk[96..100].copy_from_slice(&0x000FFC00u32.to_le_bytes());
+        unk[100..104].copy_from_slice(&0x000003FFu32.to_le_bytes());
+        unk[104..108].copy_from_slice(&0xC0000000u32.to_le_bytes());
+        unk.resize(128 + 16, 0);
+        assert!(parse_dds_bytes(&unk, Path::new("bgr10a2.dds")).is_err());
     }
 
     #[test]

@@ -155,7 +155,7 @@ void cs_lut_builder(uint3 tid : SV_DispatchThreadID) {
 // ============================================================================
 cbuffer BloomStepCb : register(b0) {
     float4 g_bloomDims;   // (dst_w, dst_h, 1/src_w, 1/src_h)
-    float4 g_bloomParams; // (scatter, clamp_max, threshold, 0)
+    float4 g_bloomParams; // (scatter, clamp_max, threshold, knee)
 };
 Texture2D<float4> g_bloomSrc0 : register(t0);
 Texture2D<float4> g_bloomSrc1 : register(t1);
@@ -169,14 +169,20 @@ void cs_bloom_prefilter(uint3 tid : SV_DispatchThreadID) {
 
     float2 uv = (float2(tid.xy) + 0.5f) / float2((float)dw, (float)dh);
     float4 s = g_bloomSrc0.SampleLevel(g_sampClamp, uv, 0.0f);
-    // Multiply by foreground coverage in alpha so background clear_color never emits fake bloom!
-    float3 c = sanitize3(s.rgb, 65504.0f) * saturate(s.a);
+    // When transparent_bg == true (g_bloomDims.z > 0.5), s.rgb is already premultiplied linear
+    // HDR over (0,0,0,0) background; do not multiply by alpha a second time.
+    // When transparent_bg == false, multiply by foreground coverage so clear_color never blooms.
+    float3 c = sanitize3(s.rgb, 65504.0f);
+    if (g_bloomDims.z <= 0.5f) {
+        c *= saturate(s.a);
+    }
     c = min(c, g_bloomParams.y);
 
     float thresh = max(g_bloomParams.z, 0.0f);
+    float knee = (g_bloomParams.w > 0.0f) ? g_bloomParams.w : (thresh * 0.5f);
     float br = max(c.r, max(c.g, c.b));
-    float rq = clamp(br - thresh + thresh * 0.5f, 0.0f, thresh);
-    rq = (rq * rq) / (2.0f * thresh + 1e-4f);
+    float rq = clamp(br - thresh + knee, 0.0f, 2.0f * knee);
+    rq = (rq * rq) / (4.0f * knee + 1e-4f);
     float w = max(rq, br - thresh) / max(br, 1e-4f);
     g_bloomDst[tid.xy] = float4(c * max(w, 0.0f), 1.0f);
 }
@@ -240,7 +246,7 @@ cbuffer UberPostCb : register(b0) {
     float4 g_uberBloom;     // (effective_bloom_intensity, tint_r, tint_g, tint_b)
     float4 g_uberVigColor;  // cb0[136]: (r, g, b, aspect)
     float4 g_uberVigParams; // cb0[137]: (cx, cy, intensity, smoothness)
-    float4 g_uberFinal;     // cb0[142]: (brightness, sat_offset, contrast_offset, 0)
+    float4 g_uberFinal;     // cb0[142]: (brightness, sat_offset, contrast_offset, transparent_bg)
 };
 Texture2D<float4> g_uberHdr   : register(t0);
 Texture2D<float4> g_uberBlmTex: register(t1);
@@ -253,7 +259,7 @@ float3 aces_rrt_odt(float3 ap0) {
     float sat = (max(mx, 1e-4f) - mn) / max(mx, 0.01f);
 
     float y = ap0.x, z = ap0.y, w = ap0.z;
-    float chroma_sq = max(w * (w - z) + z * (z - y) + y * (w - y), 0.0f);
+    float chroma_sq = max(w * (w - z) + z * (z - y) + y * (y - w), 0.0f);
     float r2_x = y + z + w + 1.75f * sqrt(chroma_sq);
     float r2_y = r2_x * (1.0f / 3.0f);
     float r2_z = sat - 0.4f;
@@ -341,9 +347,19 @@ void cs_uber_post(uint3 tid : SV_DispatchThreadID) {
     uint src_y = (g_uberDims.z > 0.5f) ? (oh - 1u - tid.y) : tid.y;
     float2 uv = float2((float)tid.x + 0.5f, (float)src_y + 0.5f) / float2((float)ow, (float)oh);
 
-    float3 hdr = sanitize3(g_uberHdr.Load(int3((int)tid.x, (int)src_y, 0)).rgb, 65504.0f);
+    float4 hdrSample = g_uberHdr.Load(int3((int)tid.x, (int)src_y, 0));
+    float3 hdr = sanitize3(hdrSample.rgb, 65504.0f);
+    float fg_alpha = saturate(sanitize_pos(hdrSample.a, 1.0f));
+    bool is_transparent_bg = (g_uberFinal.w > 0.5f);
+    if (is_transparent_bg && fg_alpha <= 1e-5f) {
+        g_uberOut[tid.xy] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
     float3 blm = sanitize3(g_uberBlmTex.SampleLevel(g_sampClamp, uv, 0.0f).rgb, 65504.0f);
-    float3 c = hdr + blm * g_uberBloom.x * g_uberBloom.yzw;
+    float3 bloom_term = blm * g_uberBloom.x * g_uberBloom.yzw;
+    float3 c = is_transparent_bg
+        ? sanitize3((hdr + bloom_term) / fg_alpha, 65504.0f)
+        : (hdr + bloom_term);
 
     if (g_uberVigParams.z > 0.0f) {
         float2 d = abs(uv - g_uberVigParams.xy) * g_uberVigParams.z;
@@ -393,5 +409,6 @@ void cs_uber_post(uint3 tid : SV_DispatchThreadID) {
         linear_to_srgb1(graded.g),
         linear_to_srgb1(graded.b)
     );
-    g_uberOut[tid.xy] = float4(srgb, 1.0f);
+    float out_a = (g_uberFinal.w > 0.5f) ? fg_alpha : 1.0f;
+    g_uberOut[tid.xy] = float4(srgb, out_a);
 }

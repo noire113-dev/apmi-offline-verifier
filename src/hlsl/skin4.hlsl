@@ -28,11 +28,12 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 pp = 0.0f;
     float3 nn = 0.0f;
     float3 tt = 0.0f;
+    float  wSum = 0.0f;
 
     [unroll]
     for (uint k = 0u; k < 4u; ++k) {
         float w = (k == 0u) ? w4.x : ((k == 1u) ? w4.y : ((k == 2u) ? w4.z : w4.w));
-        if (w <= 0.0f) continue;
+        if (!((asuint(w) & 0x7F800000u) != 0x7F800000u && w > 0.0f)) continue;
         uint bone = (k == 0u) ? b4.x : ((k == 1u) ? b4.y : ((k == 2u) ? b4.z : b4.w));
         if (bone >= boneCount) continue;
         uint mo = bone * 64u;
@@ -43,6 +44,27 @@ void main(uint3 tid : SV_DispatchThreadID) {
         pp += (p.x * r0 + p.y * r1 + p.z * r2 + r3) * w;
         nn += (n.x * r0 + n.y * r1 + n.z * r2) * w;
         tt += (t.x * r0 + t.y * r1 + t.z * r2) * w;
+        wSum += w;
+    }
+
+    if (wSum <= 1e-6f) {
+        pp = p;
+        nn = n;
+        tt = t.xyz;
+    } else {
+        pp /= wSum;
+        float nnLen = length(nn);
+        if (nnLen > 1e-6f) {
+            nn /= nnLen;
+        } else {
+            nn = n;
+        }
+        float ttLen = length(tt);
+        if (ttLen > 1e-6f) {
+            tt /= ttLen;
+        } else {
+            tt = t.xyz;
+        }
     }
 
     Output.Store3(vo,       asuint(pp));

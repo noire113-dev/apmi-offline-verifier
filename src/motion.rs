@@ -7,7 +7,7 @@
 
 use crate::gltf_motion::{
     build_gltf_clip_sequence, build_gltf_jump_sequence, halve_axial_twist, limb_axis,
-    GltfJumpSequenceConfig, DEFAULT_A_POSE_DEG,
+    rig_followers, GltfJumpSequenceConfig, DEFAULT_A_POSE_DEG,
 };
 use crate::pose::build_pose_preset_frames;
 use crate::rig::RigSpec;
@@ -80,8 +80,22 @@ pub struct MotionFrame {
     pub dt: f64,
     pub time_sec: f64,
     pub root: RootPose,
+    /// `true` when `hold_invalid_roots` backfilled/held `root` from a valid capture frame
+    /// while preserving raw `root.cb1_valid == false` for physics diagnostics & APMR export.
+    pub root_repaired: bool,
     pub palette: Vec<Mat4>,
     pub is_party: bool,
+}
+
+impl MotionFrame {
+    /// Root pose used for `vs-cb1` rendering: treats repaired/held dropout frames as valid
+    /// while leaving genuinely uncaptured clips (no valid CB1 ever seen) invalid.
+    pub fn render_root(&self) -> RootPose {
+        RootPose {
+            cb1_valid: self.root.cb1_valid || self.root_repaired,
+            ..self.root
+        }
+    }
 }
 
 /// Frames unwrapped from an APMR ring, oldest first.
@@ -188,17 +202,17 @@ fn slot_model(bytes: &[u8], slot: usize) -> (u32, usize) {
 impl RecordedClip {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let ring = RingHeader::parse(bytes)?;
-        let bone_count = ring.bone_count;
+        let (part_id, bone_count) = (ring.part_id, ring.bone_count);
         for &slot in &ring.slots {
-            let (_, frame_bones) = slot_model(bytes, slot);
+            let (frame_part, frame_bones) = slot_model(bytes, slot);
             ensure!(
-                frame_bones == bone_count,
-                "APMR slot {slot} has {frame_bones} bones but the ring header says {bone_count}; \
+                frame_bones == bone_count && frame_part == part_id,
+                "APMR slot {slot} has (part_id={frame_part}, bones={frame_bones}) but the ring header says (part_id={part_id}, bones={bone_count}); \
                  the ring mixes several models, reset the recorder before capturing"
             );
         }
         Ok(RecordedClip {
-            part_id: ring.part_id,
+            part_id,
             bone_count,
             capacity: ring.capacity,
             total_written: ring.total_written,
@@ -207,8 +221,8 @@ impl RecordedClip {
     }
 
     /// Like [`Self::from_bytes`], but accepts rings that mix several models: extracts the longest
-    /// contiguous run of frames that match the filters and share one bone count. `part_id` and
-    /// `bone_count` of the result are those of the run; the first of equally long runs wins.
+    /// contiguous run of frames that match the filters and share one `(part_id, bone_count)`.
+    /// `part_id` and `bone_count` of the result are those of the run; the first of equally long runs wins.
     pub fn from_bytes_filtered(
         bytes: &[u8],
         filter_part_id: Option<u32>,
@@ -231,7 +245,7 @@ impl RecordedClip {
                 run_start = i + 1;
                 continue;
             }
-            if model.1 != models[run_start].1 {
+            if model != models[run_start] {
                 run_start = i;
             }
             if i + 1 - run_start > best.len() {
@@ -278,20 +292,21 @@ impl RecordedClip {
                 last_time + dt
             };
             let pos = Vec3::new(f32_at(hdr, 16), f32_at(hdr, 20), f32_at(hdr, 24));
-            if pos.is_finite() {
+            if cb1_valid && pos.is_finite() {
                 last_pos = pos;
             }
             let (fx, fz) = (f32_at(hdr, 32), f32_at(hdr, 36));
-            // False for NaN too.
-            if cb1_valid && fx.hypot(fz) > 0.1 {
+            if cb1_valid && fx.is_finite() && fz.is_finite() && fx.hypot(fz) > 0.1 {
                 last_yaw = f64::atan2(fx, fz);
             }
 
             let mats = base + APMR_FRAME_HDR_BYTES;
             let mut palette = Mat4::from_bytes_le(&bytes[mats..mats + bone_count * 64])?;
-            // Unused palette slots can hold garbage.
+            // Unused palette slots can hold garbage or all-zeros.
             for m in &mut palette {
-                if !m.r.iter().flatten().all(|v| v.is_finite()) {
+                let all_finite = m.r.iter().flatten().all(|v| v.is_finite());
+                let all_zero = m.r.iter().flatten().all(|&v| v == 0.0);
+                if !all_finite || all_zero {
                     *m = Mat4::identity();
                 }
             }
@@ -303,6 +318,7 @@ impl RecordedClip {
                     facing_yaw: last_yaw,
                     cb1_valid,
                 },
+                root_repaired: false,
                 palette,
                 is_party: flags & FLAG_IS_PARTY != 0,
             });
@@ -417,18 +433,25 @@ impl RecordedClip {
 
 /// Frames without cb1 carry no usable root. Hold the nearest earlier valid root (or the first
 /// valid one for leading frames) so that a dropout does not look like a teleport.
+/// Preserves raw `cb1_valid = false` for physics diagnostics while setting `root_repaired = true`
+/// whenever a valid root was seen in the clip so rendering keeps the held transform active.
 fn hold_invalid_roots(frames: &mut [MotionFrame]) {
     let Some(mut last) = frames.iter().map(|f| f.root).find(|r| r.cb1_valid) else {
+        for f in frames {
+            f.root_repaired = false;
+        }
         return;
     };
     for f in frames {
         if f.root.cb1_valid {
             last = f.root;
+            f.root_repaired = false;
         } else {
             f.root = RootPose {
                 cb1_valid: false,
                 ..last
             };
+            f.root_repaired = true;
         }
     }
 }
@@ -442,6 +465,9 @@ pub enum ProceduralMotion {
     Turn360,
     JumpWalkTurn,
     DynamicJump,
+    /// 90-to-180 deg root-inversion stress motion for catching `pRest`-frozen parts.
+    #[serde(rename = "root_flip_90", alias = "root_flip90")]
+    RootFlip90,
 }
 
 /// Rotation in the bone's rest frame. `pivot` defaults to the joint's `rest_pivot`.
@@ -506,13 +532,17 @@ pub enum MotionSpec {
         filter_bone_count: Option<usize>,
     },
     /// `Jump` (2 s) and `JumpWalkTurn` (6 s) are sped up when `duration_sec` is shorter than
-    /// that and hold their final pose when it is longer.
+    /// that and hold their final pose when it is longer. `DynamicJump` (1.8 s) is sped up in the
+    /// same way, but repeats seamlessly when `duration_sec` is longer. It starts and ends every
+    /// cycle in a relaxed stance instead of the rest pose.
     Procedural {
         preset: ProceduralMotion,
         #[serde(default = "default_fps")]
         fps: f64,
         #[serde(default = "default_duration")]
         duration_sec: f64,
+        #[serde(default)]
+        lock_xz: bool,
     },
     KeyPose {
         frames: Vec<KeyPoseFrame>,
@@ -564,10 +594,15 @@ pub enum MotionSpec {
     },
 }
 
-/// Bone indices sorted so that every parent precedes its children. `parents` must be acyclic.
+/// Bone indices sorted so that every parent precedes its children. Bounded against cyclic `parents`.
 pub fn parent_first_order(parents: &[Option<usize>]) -> Vec<usize> {
+    let limit = parents.len() + 1;
     let mut order: Vec<usize> = (0..parents.len()).collect();
-    order.sort_by_cached_key(|&b| successors(Some(b), |&c| parents[c]).count());
+    order.sort_by_cached_key(|&b| {
+        successors(Some(b), |&c| parents.get(c).copied().flatten())
+            .take(limit)
+            .count()
+    });
     order
 }
 
@@ -609,6 +644,36 @@ impl PaletteTopology {
             parents,
             pivots,
         }
+    }
+
+    /// Like [`Self::new`], but unjointed follower bones declared in `RigSpec::followers` (or
+    /// built-in preset follower tables when `rig.followers` is empty) ride their leader limb
+    /// instead of the pelvis.
+    pub fn with_followers(rig: &RigSpec) -> Self {
+        let mut topo = Self::new(rig);
+        let n = topo.parents.len();
+        let joints: HashSet<usize> = rig.joints.iter().map(|j| j.id).collect();
+        let joint_parents: HashSet<usize> = rig.joints.iter().filter_map(|j| j.parent).collect();
+        for (b, leader) in rig_followers(rig) {
+            // A bone that carries joints must not follow one of them, and assignment must stay acyclic.
+            if b < n
+                && leader < n
+                && b != leader
+                && joints.contains(&leader)
+                && !joints.contains(&b)
+                && !joint_parents.contains(&b)
+            {
+                let creates_cycle = successors(Some(leader), |&c| topo.parents.get(c).copied().flatten())
+                    .take(n + 1)
+                    .any(|anc| anc == b);
+                if !creates_cycle {
+                    topo.parents[b] = Some(leader);
+                    topo.pivots[b] = topo.pivots[leader];
+                }
+            }
+        }
+        topo.order = parent_first_order(&topo.parents);
+        topo
     }
 
     /// Parent-relative quaternion slerp plus linear motion of each joint pivot. Endpoints are
@@ -700,7 +765,8 @@ pub fn build_motion_frames(spec: &MotionSpec, rig: &RigSpec) -> Result<Vec<Motio
             preset,
             fps,
             duration_sec,
-        } => procedural_frames(*preset, *fps, *duration_sec, rig),
+            lock_xz,
+        } => procedural_frames(*preset, *fps, *duration_sec, *lock_xz, rig),
         MotionSpec::KeyPose { frames, fps } => key_pose_frames(frames, *fps, rig),
         MotionSpec::StaticDump {
             cs_t2_path,
@@ -718,6 +784,7 @@ pub fn build_motion_frames(spec: &MotionSpec, rig: &RigSpec) -> Result<Vec<Motio
                     dt: 1.0 / fps,
                     time_sec: i as f64 / fps,
                     root: RootPose::identity(),
+                    root_repaired: false,
                     palette: palette.clone(),
                     is_party: rig.is_party,
                 })
@@ -815,12 +882,45 @@ fn recorded_frames(
         let repeated = i >= src.len();
         if repeated {
             if i % src.len() == 0 {
-                seam = out[i - 1].root;
+                // Advance the wrap seam by one extrapolated horizontal/yaw step so frame `k * N`
+                // does not duplicate frame `k * N - 1` (preventing a 1-frame velocity stall).
+                let prev = out[i - 1].root;
+                let (step_xz, step_yaw) = if i >= 2 {
+                    let d = prev.world_pos.sub(out[i - 2].root.world_pos);
+                    let d_xz = Vec3::new(d.0[0], 0.0, d.0[2]);
+                    let dy = prev.facing_yaw - out[i - 2].root.facing_yaw;
+                    let dy = dy - TAU * (dy / TAU).round();
+                    (
+                        if d_xz.len() <= 0.50 { d_xz } else { Vec3::zero() },
+                        if dy.abs() <= PI * 0.25 { dy } else { 0.0 },
+                    )
+                } else {
+                    (Vec3::zero(), 0.0)
+                };
+                seam = RootPose {
+                    world_pos: Vec3::new(
+                        prev.world_pos.0[0] + step_xz.0[0],
+                        first.world_pos.0[1],
+                        prev.world_pos.0[2] + step_xz.0[2],
+                    ),
+                    facing_yaw: prev.facing_yaw + step_yaw,
+                    cb1_valid: prev.cb1_valid,
+                };
             }
-            // Re-express the root path relative to where the previous cycle ended.
+            // Re-express horizontal (XZ) root motion relative to the seam while preserving
+            // the frame's own Y height (avoiding cumulative Y-staircasing across loops).
             let turn = Mat4::from_root(Vec3::zero(), seam.facing_yaw - first.facing_yaw);
-            let offset = turn.transform_dir(f.root.world_pos.sub(first.world_pos));
-            f.root.world_pos = seam.world_pos.add(offset);
+            let rel_xz = Vec3::new(
+                f.root.world_pos.0[0] - first.world_pos.0[0],
+                0.0,
+                f.root.world_pos.0[2] - first.world_pos.0[2],
+            );
+            let offset = turn.transform_dir(rel_xz);
+            f.root.world_pos = Vec3::new(
+                seam.world_pos.0[0] + offset.0[0],
+                f.root.world_pos.0[1],
+                seam.world_pos.0[2] + offset.0[2],
+            );
             f.root.facing_yaw += seam.facing_yaw - first.facing_yaw;
         }
         if let Some(dt) = override_dt {
@@ -852,7 +952,7 @@ fn key_pose_frames(keys: &[KeyPoseFrame], fps: f64, rig: &RigSpec) -> Result<Vec
             k.time_sec
         );
     }
-    let topo = PaletteTopology::new(rig);
+    let topo = PaletteTopology::with_followers(rig);
     let poses = keys
         .iter()
         .enumerate()
@@ -890,6 +990,7 @@ fn key_pose_frames(keys: &[KeyPoseFrame], fps: f64, rig: &RigSpec) -> Result<Vec
                 dt: 1.0 / fps,
                 time_sec: i as f64 / fps,
                 root: root_a.lerp(root_b, u),
+                root_repaired: false,
                 palette: topo.interpolate(pal_a, pal_b, u),
                 is_party: rig.is_party,
             }
@@ -986,6 +1087,7 @@ fn axis_deg(axis: Vec3, deg: f64) -> Quat {
     Quat::from_axis_angle(axis, deg.to_radians())
 }
 
+/// `[pitch, yaw, roll]` in degrees: roll applies first, yaw last.
 fn euler_quat([pitch, yaw, roll]: [f64; 3]) -> Quat {
     axis_deg(Y_AXIS, yaw)
         .mul(axis_deg(X_AXIS, pitch))
@@ -1022,9 +1124,32 @@ impl BodyPose {
                 p.add_walk(t - COMBO_WALK_AT, Some(COMBO_WALK_SEC));
                 p.add_turn((t - COMBO_TURN_AT) / COMBO_TURN_SEC);
             }
+            ProceduralMotion::RootFlip90 => p.add_root_flip_90(t / duration),
+            // Posed by `DynamicJumper`.
             ProceduralMotion::DynamicJump => {}
         }
         p
+    }
+
+    /// 0 -> 90 deg hold -> 180 deg full root-inversion hold -> 0 recovery.
+    /// Exposes any `pRest`-frozen submesh immediately during 90-180 deg flips.
+    fn add_root_flip_90(&mut self, u: f64) {
+        let u = u.clamp(0.0, 1.0);
+        let pitch_deg = if u < 0.30 {
+            90.0 * smoothstep(u / 0.30)
+        } else if u < 0.40 {
+            90.0
+        } else if u < 0.65 {
+            90.0 + 90.0 * smoothstep((u - 0.40) / 0.25)
+        } else if u < 0.75 {
+            180.0
+        } else {
+            180.0 * (1.0 - smoothstep((u - 0.75) / 0.25))
+        };
+        self.pelvis[0] += pitch_deg;
+        // Lift pelvis slightly while inverted so the head remains above Y = 0 in frame.
+        let lift = 0.25 * 0.5 * (1.0 - pitch_deg.to_radians().cos());
+        self.pelvis_shift = self.pelvis_shift.add(Vec3::new(0.0, lift, 0.0));
     }
 
     /// Breathing plus a slow weight shift.
@@ -1161,15 +1286,9 @@ impl BodyBones {
     fn palette(&self, pose: &BodyPose, topo: &PaletteTopology) -> Vec<Mat4> {
         let rest = vec![Mat4::identity(); topo.order.len()];
         let mut local = rest.clone();
-        let mut set = |bone: usize, [pitch, yaw, roll]: [f64; 3], shift: Vec3| {
-            let axis = |x, y, z, deg: f64| {
-                Quat::from_axis_angle(Vec3::new(x, y, z), deg.to_radians())
-            };
-            let q = axis(0.0, 1.0, 0.0, yaw)
-                .mul(axis(1.0, 0.0, 0.0, pitch))
-                .mul(axis(0.0, 0.0, 1.0, roll));
+        let mut set = |bone: usize, angles: [f64; 3], shift: Vec3| {
             let pivot = topo.pivots[bone];
-            local[bone] = rigid_between(q, pivot, pivot.add(shift));
+            local[bone] = rigid_between(euler_quat(angles), pivot, pivot.add(shift));
         };
         if let Some(b) = self.pelvis {
             set(b, pose.pelvis, pose.pelvis_shift);
@@ -1193,6 +1312,7 @@ impl BodyBones {
 
 // ---- Dynamic jump ------------------------------------------------------------------------
 
+/// Length of one `DynamicJump` cycle. Both ends are the same motionless stance.
 pub(crate) const DYNAMIC_JUMP_SEC: f64 = 1.8;
 const DJ_CROUCH_AT: f64 = 0.32;
 const DJ_TAKEOFF_AT: f64 = 0.50;
@@ -1200,12 +1320,16 @@ const DJ_TOUCHDOWN_AT: f64 = 1.12;
 const DJ_SQUASH_AT: f64 = 1.30;
 const DJ_AIR_SEC: f64 = DJ_TOUCHDOWN_AT - DJ_TAKEOFF_AT;
 const DJ_PEAK_M: f64 = 0.50;
+/// Vertical speed at takeoff and touchdown, and gravity of the flight parabola.
 const DJ_SPEED: f64 = 4.0 * DJ_PEAK_M / DJ_AIR_SEC;
 const DJ_GRAVITY: f64 = 2.0 * DJ_SPEED / DJ_AIR_SEC;
+/// Crossfades between planted legs and the air pose, after takeoff and before touchdown.
 const DJ_TUCK_SEC: f64 = 0.12;
 const DJ_REACH_SEC: f64 = 0.14;
+/// Thigh and shin length of rigs without leg joints.
 const DJ_LEG_SEGMENT: f64 = 0.40;
 
+/// `(time, knee bend)` that sets the pelvis height, see [`DynamicJumper::pelvis_height`].
 const DJ_KNEES: [(f64, f64); 5] = [
     (0.0, 3.5),
     (DJ_CROUCH_AT, 90.0),
@@ -1214,8 +1338,10 @@ const DJ_KNEES: [(f64, f64); 5] = [
     (DJ_SQUASH_AT, 97.0),
 ];
 
+/// Channel values per key time, sampled by [`track`]. Angles are degrees.
 type Keys<const N: usize> = [(f64, [f64; N])];
 
+/// Pelvis `[pitch, yaw, roll]` and its backward shift in meters.
 const DJ_PELVIS: &Keys<4> = &[
     (0.0, [0.0; 4]),
     (0.30, [10.0, 4.0, -1.5, 0.10]),
@@ -1226,6 +1352,7 @@ const DJ_PELVIS: &Keys<4> = &[
     (DYNAMIC_JUMP_SEC, [0.0; 4]),
 ];
 
+/// `[pitch, yaw, roll]` of each of the two spine joints and the chest.
 const DJ_SPINE: &Keys<3> = &[
     (0.0, [0.0; 3]),
     (0.30, [6.0, -1.5, 0.5]),
@@ -1236,6 +1363,7 @@ const DJ_SPINE: &Keys<3> = &[
     (DYNAMIC_JUMP_SEC, [0.0; 3]),
 ];
 
+/// `[pitch, yaw, roll]` of both the neck and the head, keeping the eyes forward.
 const DJ_HEAD: &Keys<3> = &[
     (0.0, [0.0; 3]),
     (0.30, [-11.0, 0.0, 0.0]),
@@ -1246,7 +1374,10 @@ const DJ_HEAD: &Keys<3> = &[
     (DYNAMIC_JUMP_SEC, [0.0; 3]),
 ];
 
+/// `[out, forward, elbow, wrist, clavicle lift]`. The first two are the tilt of the upper arm away
+/// from straight down in the chest frame; the length of that pair is the elevation.
 const DJ_ARM_STAND: [f64; 5] = [15.0, 2.0, 12.0, 4.0, -4.5];
+/// Left, right.
 const DJ_ARMS: [&Keys<5>; 2] = [
     &[
         (0.0, DJ_ARM_STAND),
@@ -1270,6 +1401,8 @@ const DJ_ARMS: [&Keys<5>; 2] = [
     ],
 ];
 
+/// Planted legs: heel lift about the ball of the foot, and how far the knees point outward.
+/// The heels still rise at takeoff, so the ankles share the push and the knees extend more slowly.
 const DJ_STANCE: &Keys<2> = &[
     (0.0, [0.0, 0.0]),
     (0.34, [0.0, 5.0]),
@@ -1281,6 +1414,8 @@ const DJ_STANCE: &Keys<2> = &[
     (DYNAMIC_JUMP_SEC, [0.0, 0.0]),
 ];
 
+/// Air pose, left and right: `[hip flexion, hip abduction, knee bend, foot, toes]`. Positive feet
+/// and toes point down.
 const DJ_AIR_LEGS: [&Keys<5>; 2] = [
     &[
         (DJ_TAKEOFF_AT, [12.0, 2.0, 25.0, 26.0, 0.0]),
@@ -1300,8 +1435,10 @@ const DJ_AIR_LEGS: [&Keys<5>; 2] = [
     ],
 ];
 
+/// `(time, [value, velocity, acceleration])`.
 type Knot = (f64, [f64; 3]);
 
+/// Quintic Hermite segment, clamped outside of its two knots.
 fn quintic(t: f64, (t0, [x0, v0, a0]): Knot, (t1, [x1, v1, a1]): Knot) -> f64 {
     let h = t1 - t0;
     let u = ((t - t0) / h).clamp(0.0, 1.0);
@@ -1312,6 +1449,8 @@ fn quintic(t: f64, (t0, [x0, v0, a0]): Knot, (t1, [x1, v1, a1]): Knot) -> f64 {
         + 0.5 * h * h * (a0 * u2 * w * w * w + a1 * u3 * w * w)
 }
 
+/// C2 interpolation through the keys. It rests at local extrema and at both ends, and passes
+/// through the other keys without stopping.
 fn track<const N: usize>(keys: &Keys<N>, t: f64) -> [f64; N] {
     let next = keys.partition_point(|k| k.0 <= t).clamp(1, keys.len() - 1);
     std::array::from_fn(|c| {
@@ -1331,11 +1470,15 @@ fn track<const N: usize>(keys: &Keys<N>, t: f64) -> [f64; N] {
 }
 
 struct JumpArm {
+    /// Shoulder, upper arm, lower arm, hand.
     bones: [Option<usize>; 4],
+    /// Rest direction of the upper arm.
     dir: Vec3,
 }
 
+/// Rest-pose joint positions. Missing joints are replaced by estimates.
 struct JumpLeg {
+    /// Thigh, shin, foot, toes.
     bones: [Option<usize>; 4],
     hip: Vec3,
     knee: Vec3,
@@ -1344,6 +1487,8 @@ struct JumpLeg {
 }
 
 impl JumpLeg {
+    /// `(stretched, m, p)`: the knee angle of the fully stretched leg, and
+    /// `|hip -> ankle|^2 = m + p * cos(angle - stretched)`.
     fn reach_curve(&self) -> (f64, f64, f64) {
         let (a, b) = (self.knee.sub(self.hip), self.ankle.sub(self.knee));
         let ([ax, ay, az], [bx, by, bz]) = (a.0, b.0);
@@ -1355,25 +1500,38 @@ impl JumpLeg {
         )
     }
 
+    /// Ankle of a planted foot whose heel is lifted by `heel_deg`.
     fn planted_ankle(&self, heel_deg: f64) -> Vec3 {
         let lifted = axis_deg(X_AXIS, heel_deg).rotate_vec3(self.ankle.sub(self.ball));
         self.ball.add(lifted)
     }
 
+    /// Thigh and shin rotations that put the ankle on `ankle`. The knee bends forward, and
+    /// `knee_out_deg` (positive toward +X) turns it about the hip-ankle line.
     fn solve(&self, hip: Vec3, ankle: Vec3, knee_out_deg: f64) -> (Quat, Quat) {
         let (stretched, m, p) = self.reach_curve();
         let to = ankle.sub(hip);
-        let bend = stretched + ((to.len_sq() - m) / p).clamp(-1.0, 1.0).acos();
+        let bend = if p > 1e-12 {
+            stretched + ((to.len_sq() - m) / p).clamp(-1.0, 1.0).acos()
+        } else {
+            stretched
+        };
         let knee = Quat::from_axis_angle(X_AXIS, bend);
         let from = self
             .knee
             .sub(self.hip)
             .add(knee.rotate_vec3(self.ankle.sub(self.knee)));
+        // `to` points down, so a turn toward +X is negative about it.
         let thigh = axis_deg(to, -knee_out_deg).mul(Quat::shortest_arc(from, to));
         (thigh, thigh.mul(knee))
     }
 }
 
+/// In-place jump: crouch, launch, asymmetric air tuck, landing squash and recovery.
+///
+/// On the ground the legs are solved from the rig's own pivots, so both feet stay planted. In the
+/// air they follow [`DJ_AIR_LEGS`]. Upper arms only ever swing, without any twist relative to the
+/// clavicle.
 struct DynamicJumper {
     topo: PaletteTopology,
     pelvis: Option<usize>,
@@ -1381,15 +1539,19 @@ struct DynamicJumper {
     head: Vec<usize>,
     arms: [JumpArm; 2],
     legs: [JumpLeg; 2],
+    /// Limb axis per twist helper.
     twist_axis: Vec<Option<Vec3>>,
+    /// Vertical pelvis shift at each of [`DJ_KNEES`].
     heights: [f64; DJ_KNEES.len()],
 }
 
+/// Joint name suffix and X sign, character left first.
 const SIDES: [(&str, f64); 2] = [("L", -1.0), ("R", 1.0)];
 
 impl DynamicJumper {
+    /// `rig` must already be validated.
     fn new(rig: &RigSpec) -> Self {
-        let topo = PaletteTopology::new(rig);
+        let topo = PaletteTopology::with_followers(rig);
         let joints = rig.joint_map();
         let body = BodyBones::from_rig(rig);
         let find = |names: &[&str], side: &str| {
@@ -1470,8 +1632,10 @@ impl DynamicJumper {
         jumper
     }
 
+    /// Pelvis rotation and hip positions at `t`, without the vertical shift.
     fn hips(&self, t: f64) -> (Quat, [Vec3; 2]) {
         let [pitch, yaw, roll, back] = track(DJ_PELVIS, t);
+        // Without a pelvis bone the hips can only follow the root.
         let (q, center) = match self.pelvis {
             Some(b) => (euler_quat([pitch, yaw, roll]), self.topo.pivots[b]),
             None => (Quat::identity(), Vec3::zero()),
@@ -1484,6 +1648,8 @@ impl DynamicJumper {
         (q, hips)
     }
 
+    /// Vertical pelvis shift that keeps both feet planted at `t` with the knees bent by at least
+    /// `knee_deg`.
     fn standing_height(&self, t: f64, knee_deg: f64) -> f64 {
         let (_, hips) = self.hips(t);
         let [heel, _] = track(DJ_STANCE, t);
@@ -1500,6 +1666,8 @@ impl DynamicJumper {
             .fold(f64::INFINITY, f64::min)
     }
 
+    /// Vertical pelvis shift. It reaches the speed and acceleration of the flight parabola at
+    /// takeoff and picks them up again at touchdown.
     fn pelvis_height(&self, t: f64) -> f64 {
         let [stand, crouch, takeoff, touchdown, squash] = self.heights;
         let still = |time: f64, y: f64| (time, [y, 0.0, 0.0]);
@@ -1527,6 +1695,7 @@ impl DynamicJumper {
         quintic(t, from, to)
     }
 
+    /// Object-space rotation of each driven bone, with the pelvis raised by `height`.
     fn rotations(&self, t: f64, height: f64) -> Vec<Option<Quat>> {
         let mut rot = vec![None; self.topo.order.len()];
         let mut set = |bone: Option<usize>, q: Quat| {
@@ -1537,6 +1706,7 @@ impl DynamicJumper {
 
         let (pelvis, hips) = self.hips(t);
         set(self.pelvis, pelvis);
+        // The topmost joint always gets all `steps`, even when joints below it are missing.
         let mut climb = |bones: &[usize], base: Quat, step: Quat, steps: usize| {
             let mut q = base;
             for above in (0..steps).rev() {
@@ -1558,10 +1728,16 @@ impl DynamicJumper {
                 .normalize_or(Vec3::zero())
                 .mul_scalar(s)
                 .add(Vec3::new(0.0, -c, 0.0));
+            // The clavicle shares part of the forward or backward reach. +Y turns the left shoulder
+            // forward and the right one backward.
             let protract = (0.30 * forward).clamp(-12.0, 16.0);
             let clavicle = axis_deg(Y_AXIS, -sx * protract).mul(axis_deg(Z_AXIS, sx * lift));
             let swing = Quat::shortest_arc(arm.dir, clavicle.conjugate().rotate_vec3(aim));
-            let hinge = arm.dir.cross(Z_AXIS);
+            // Square to the arm, bends the forearm straight forward.
+            let mut hinge = arm.dir.cross(Z_AXIS);
+            if hinge.len_sq() < 1e-12 {
+                hinge = Vec3::new(-1.0, 0.0, 0.0);
+            }
             let shoulder = chest.mul(clavicle);
             let upper = shoulder.mul(swing);
             let lower = upper.mul(axis_deg(hinge, elbow));
@@ -1597,6 +1773,7 @@ impl DynamicJumper {
         rot
     }
 
+    /// Root position and palette at `t` seconds. The motion repeats every [`DYNAMIC_JUMP_SEC`].
     fn sample(&self, t: f64) -> (Vec3, Vec<Mat4>) {
         let t = t.rem_euclid(DYNAMIC_JUMP_SEC);
         let height = self.pelvis_height(t);
@@ -1640,6 +1817,7 @@ fn procedural_frames(
     preset: ProceduralMotion,
     fps: f64,
     duration: f64,
+    lock_xz: bool,
     rig: &RigSpec,
 ) -> Result<Vec<MotionFrame>> {
     check_fps(fps)?;
@@ -1665,7 +1843,11 @@ fn procedural_frames(
         return Ok((0..count)
             .map(|i| {
                 let time_sec = i as f64 / fps;
-                let (world_pos, palette) = jumper.sample(time_sec * rate);
+                let (mut world_pos, palette) = jumper.sample(time_sec * rate);
+                if lock_xz {
+                    world_pos.0[0] = 0.0;
+                    world_pos.0[2] = 0.0;
+                }
                 MotionFrame {
                     dt: 1.0 / fps,
                     time_sec,
@@ -1674,6 +1856,7 @@ fn procedural_frames(
                         facing_yaw: 0.0,
                         cb1_valid: true,
                     },
+                    root_repaired: false,
                     palette,
                     is_party: rig.is_party,
                 }
@@ -1681,7 +1864,7 @@ fn procedural_frames(
             .collect());
     }
 
-    let topo = PaletteTopology::new(rig);
+    let topo = PaletteTopology::with_followers(rig);
     let bones = BodyBones::from_rig(rig);
     Ok((0..count)
         .map(|i| {
@@ -1691,6 +1874,10 @@ fn procedural_frames(
             if bones.pelvis.is_none() {
                 world_pos = world_pos.add(pose.pelvis_shift);
             }
+            if lock_xz {
+                world_pos.0[0] = 0.0;
+                world_pos.0[2] = 0.0;
+            }
             MotionFrame {
                 dt: 1.0 / fps,
                 time_sec,
@@ -1699,6 +1886,7 @@ fn procedural_frames(
                     facing_yaw: pose.yaw_rad,
                     cb1_valid: true,
                 },
+                root_repaired: false,
                 palette: bones.palette(&pose, &topo),
                 is_party: rig.is_party,
             }
@@ -1754,6 +1942,7 @@ mod tests {
                             facing_yaw: 3.0 * (f * 0.05).sin(),
                             cb1_valid: true,
                         },
+                        root_repaired: false,
                         palette: (0..bone_count)
                             .map(|b| Mat4::translation(Vec3::new(f, b as f64, 0.5)))
                             .collect(),
@@ -1773,6 +1962,7 @@ mod tests {
             preset,
             fps: 60.0,
             duration_sec,
+            lock_xz: false,
         };
         build_motion_frames(&spec, rig).unwrap()
     }
@@ -1983,7 +2173,12 @@ mod tests {
 
     #[test]
     fn key_pose_slerp_stays_rigid_and_connected() {
-        let rig = RigSpec::example_humanoid();
+        let mut rig = RigSpec::example_humanoid();
+        rig.followers.push(crate::rig::FollowerRangeSpec {
+            first_bone: 35,
+            last_bone: 36,
+            leader_bone: 12,
+        });
         let json = r#"{ "type": "key_pose", "fps": 2, "frames": [
             { "time_sec": 0, "root_pos": [0, 0, 0], "facing_yaw_deg": 0 },
             { "time_sec": 1, "root_pos": [2, 0, 4], "facing_yaw_deg": 90, "bone_rotations_deg": [
@@ -2012,7 +2207,8 @@ mod tests {
                 1e-9,
             );
         }
-        // Bones without a joint entry ride the pelvis.
+        // Declarative follower bone 35 rides Hand_L (12); unmapped bone 38 rides Pelvis (1).
+        assert_mat(&mid.palette[35], &mid.palette[12], 1e-9);
         assert_mat(&mid.palette[38], &mid.palette[1], 1e-9);
     }
 
@@ -2048,16 +2244,23 @@ mod tests {
             preset,
             fps,
             duration_sec,
+            lock_xz,
         } = spec
         else {
             panic!("wrong variant: {spec:?}");
         };
         assert_eq!(preset, ProceduralMotion::Turn360);
-        assert_eq!((fps, duration_sec), (60.0, 4.0));
+        assert_eq!((fps, duration_sec, lock_xz), (60.0, 4.0, false));
         assert_eq!(
             serde_json::to_string(&ProceduralMotion::JumpWalkTurn).unwrap(),
             "\"jump_walk_turn\""
         );
+        assert_eq!(
+            serde_json::to_string(&ProceduralMotion::RootFlip90).unwrap(),
+            "\"root_flip_90\""
+        );
+        let rf: ProceduralMotion = serde_json::from_str("\"root_flip_90\"").unwrap();
+        assert_eq!(rf, ProceduralMotion::RootFlip90);
     }
 
     #[test]
@@ -2132,13 +2335,517 @@ mod tests {
 
         let looped = looped.unwrap();
         let z: Vec<f64> = looped.iter().map(|f| f.root.world_pos.0[2]).collect();
-        assert_eq!(z, [0.0, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0]);
+        assert_eq!(z, [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]);
         assert_eq!(looped[4].palette, src.frames[1].palette);
         assert!((looped[6].time_sec - 0.12).abs() < 1e-12);
         assert!(looped.iter().all(|f| f.dt == 0.02));
+        // No cumulative Y-staircasing when clip start/end Y differ.
+        let mut y_src = clip(0..3, 100);
+        y_src.frames[0].root.world_pos = Vec3::new(0.0, 0.0, 0.0);
+        y_src.frames[1].root.world_pos = Vec3::new(0.0, 0.2, 0.5);
+        y_src.frames[2].root.world_pos = Vec3::new(0.0, 0.1, 1.0);
+        let y_loop = recorded_frames(&y_src, true, Some(9), Some(0.02)).unwrap();
+        assert!((y_loop[6].root.world_pos.0[1] - 0.0).abs() < 1e-12);
+        assert!((y_loop[8].root.world_pos.0[1] - 0.1).abs() < 1e-12);
 
         let still = still.unwrap();
         assert_eq!(still.len(), 5);
         assert!(still.iter().all(|f| f.palette == src.frames[1].palette));
+    }
+
+    #[test]
+    fn v15_motion_fixes_apmr_cyclic_root_flip_lock_xz_and_followers() {
+        // 1. APMR: cb1_valid == false must not pollute last_pos; INF facing is rejected; mixed part_id does not merge.
+        let mut src = clip(0..4, 2);
+        let mut bytes = src.to_ring_bytes(4, 4).unwrap();
+        let inf = f32::INFINITY.to_bits();
+        let nan = f32::NAN.to_bits();
+        // Frame 0: cb1_valid == false with garbage pos (999, 999, 999).
+        put_words(&mut bytes, slot_offset(0) + 12, &[0]);
+        put_words(&mut bytes, slot_offset(0) + 16, &[999.0f32.to_bits(); 3]);
+        // Frame 1: cb1_valid == true, NaN pos, +INF facing -> must NOT inherit 999 or accept INF.
+        put_words(&mut bytes, slot_offset(1) + 16, &[nan; 3]);
+        put_words(&mut bytes, slot_offset(1) + 32, &[inf, 0]);
+        let frames = RecordedClip::from_bytes(&bytes).unwrap().frames;
+        assert_eq!(frames[1].root.world_pos, Vec3::zero());
+        assert_eq!(frames[1].root.facing_yaw, 0.0);
+
+        // Mixed part_id with equal bone_count must not merge into one run.
+        let mut mixed = clip(0..4, 10).to_ring_bytes(4, 4).unwrap();
+        put_words(&mut mixed, slot_offset(0) + 48, &[1]);
+        put_words(&mut mixed, slot_offset(1) + 48, &[1]);
+        put_words(&mut mixed, slot_offset(2) + 48, &[2]);
+        put_words(&mut mixed, slot_offset(3) + 48, &[2]);
+        assert!(RecordedClip::from_bytes(&mixed).is_err());
+        let filt = RecordedClip::from_bytes_filtered(&mixed, None, Some(10)).unwrap();
+        assert_eq!(filt.frames.len(), 2);
+
+        // 2. parent_first_order terminates on cyclic parents.
+        let cyc = parent_first_order(&[Some(1), Some(0), None]);
+        assert_eq!(cyc.len(), 3);
+
+        // 3. ProceduralMotion::RootFlip90 hits 90 deg and 180 deg inversions cleanly.
+        let rig = RigSpec::example_humanoid();
+        let flip = procedural(ProceduralMotion::RootFlip90, 2.0, &rig);
+        assert_eq!(flip.len(), 120);
+        for f in &flip {
+            f.palette.iter().for_each(assert_orthonormal);
+        }
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let at90 = flip[42].palette[1].transform_dir(up); // u = 0.35 -> 90 deg pitch -> up maps to +Z
+        assert!(at90.0[2] > 0.99, "90-deg flip expected +Z, got {at90:?}");
+        let at180 = flip[84].palette[1].transform_dir(up); // u = 0.70 -> 180 deg pitch -> up maps to -Y
+        assert!(at180.0[1] < -0.99, "180-deg flip expected -Y, got {at180:?}");
+
+        // 4. MotionSpec::Procedural lock_xz keeps XZ locomotion locked at origin.
+        let walk_locked = build_motion_frames(
+            &MotionSpec::Procedural {
+                preset: ProceduralMotion::Walk,
+                fps: 60.0,
+                duration_sec: 2.0,
+                lock_xz: true,
+            },
+            &rig,
+        )
+        .unwrap();
+        for f in &walk_locked {
+            assert_eq!(f.root.world_pos.0[0], 0.0);
+            assert_eq!(f.root.world_pos.0[2], 0.0);
+        }
+
+        // 5. DynamicJumper JumpLeg::solve handles degenerate p == 0 without NaN.
+        let deg_leg = JumpLeg {
+            bones: [None; 4],
+            hip: Vec3::new(0.0, 1.0, 0.0),
+            knee: Vec3::new(0.1, 1.0, 0.0),
+            ankle: Vec3::new(0.2, 1.0, 0.0),
+            ball: Vec3::new(0.2, 0.95, 0.1),
+        };
+        let (q_th, q_sh) = deg_leg.solve(deg_leg.hip, deg_leg.ankle, 0.0);
+        assert!(q_th.w.is_finite() && q_sh.w.is_finite());
+        let _ = &mut src;
+    }
+
+    #[test]
+    fn hold_invalid_roots_tracks_repaired_vs_all_invalid_for_rendering() {
+        // 1. Frame 0 invalid + mid-clip dropout: raw cb1_valid stays false for physics diagnostics
+        //    while render_root() stays valid & held so rendering neither freezes nor snaps back.
+        let mut bytes = clip(0..4, 1).to_ring_bytes(4, 4).unwrap();
+        put_words(&mut bytes, slot_offset(0) + 12, &[0]); // frame 0 invalid
+        put_words(&mut bytes, slot_offset(2) + 12, &[0]); // frame 2 mid-clip dropout
+        let frames = RecordedClip::from_bytes(&bytes).unwrap().frames;
+        assert!(!frames[0].root.cb1_valid && frames[0].root_repaired);
+        assert!(frames[1].root.cb1_valid && !frames[1].root_repaired);
+        assert!(!frames[2].root.cb1_valid && frames[2].root_repaired);
+        assert!(frames[3].root.cb1_valid && !frames[3].root_repaired);
+        assert!(frames.iter().all(|f| f.render_root().cb1_valid));
+        assert_eq!(frames[0].render_root().world_pos, frames[1].root.world_pos);
+        assert_eq!(frames[2].render_root().world_pos, frames[1].root.world_pos);
+        assert_ne!(frames[3].render_root().world_pos, frames[1].root.world_pos);
+
+        // 2. All frames invalid (no valid CB1 ever seen): render_root() stays invalid!
+        let mut all_bad = clip(0..3, 1).to_ring_bytes(3, 3).unwrap();
+        for s in 0..3 {
+            put_words(&mut all_bad, slot_offset(s) + 12, &[0]);
+        }
+        let bad_frames = RecordedClip::from_bytes(&all_bad).unwrap().frames;
+        assert!(bad_frames.iter().all(|f| !f.root.cb1_valid && !f.root_repaired && !f.render_root().cb1_valid));
+    }
+
+    const RIG_PRESETS: [&str; 1] = ["example_humanoid"];
+
+    /// Joint `name` of the rig: id and rest pivot.
+    fn joint(rig: &RigSpec, name: &str) -> (usize, Vec3) {
+        let id = find_joint(rig, &[name]).unwrap();
+        (id, Vec3(rig.joint_map()[&id].rest_pivot))
+    }
+
+    /// Object-space position of a joint.
+    fn joint_pos(rig: &RigSpec, palette: &[Mat4], name: &str) -> Vec3 {
+        let (id, pivot) = joint(rig, name);
+        palette[id].transform_point(pivot)
+    }
+
+    /// Angle of the segment `from -> to`, in degrees from straight down.
+    fn from_down(rig: &RigSpec, palette: &[Mat4], from: &str, to: &str) -> f64 {
+        let v = joint_pos(rig, palette, to).sub(joint_pos(rig, palette, from));
+        (-v.0[1] / v.len()).acos().to_degrees()
+    }
+
+    fn dynamic_jump(rig: &RigSpec, fps: f64, duration_sec: f64) -> Vec<MotionFrame> {
+        let spec = MotionSpec::Procedural {
+            preset: ProceduralMotion::DynamicJump,
+            fps,
+            duration_sec,
+            lock_xz: false,
+        };
+        build_motion_frames(&spec, rig).unwrap()
+    }
+
+    /// Largest difference between two frames over the root and every palette entry.
+    fn frame_diff(a: &MotionFrame, b: &MotionFrame) -> f64 {
+        let cells = |f: &MotionFrame| -> Vec<f64> {
+            let palette = f.palette.iter().flat_map(|m| m.r).flatten();
+            let root = f.root.world_pos.0.into_iter().chain([f.root.facing_yaw]);
+            root.chain(palette).collect()
+        };
+        cells(a)
+            .iter()
+            .zip(cells(b))
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn dynamic_jump_json_roundtrip() {
+        let name = serde_json::to_string(&ProceduralMotion::DynamicJump).unwrap();
+        assert_eq!(name, "\"dynamic_jump\"");
+        let back: ProceduralMotion = serde_json::from_str(&name).unwrap();
+        assert_eq!(back, ProceduralMotion::DynamicJump);
+
+        let spec: MotionSpec = serde_json::from_str(
+            r#"{ "type": "procedural", "preset": "dynamic_jump", "duration_sec": 5.4 }"#,
+        )
+        .unwrap();
+        let back: MotionSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        for spec in [spec, back] {
+            let MotionSpec::Procedural {
+                preset,
+                fps,
+                duration_sec,
+                lock_xz,
+            } = spec
+            else {
+                panic!("wrong variant: {spec:?}");
+            };
+            assert_eq!(preset, ProceduralMotion::DynamicJump);
+            assert_eq!((fps, duration_sec, lock_xz), (60.0, 5.4, false));
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_root_height() {
+        let rig = RigSpec::example_humanoid();
+        // The short run is sped up and must still contain the whole jump.
+        for (duration, peaks) in [(1.8, 1), (0.9, 1), (5.4, 3)] {
+            let frames = dynamic_jump(&rig, 240.0, duration);
+            let y: Vec<f64> = frames.iter().map(|f| f.root.world_pos.0[1]).collect();
+            let peak = y.iter().copied().fold(0.0, f64::max);
+            assert!((0.48..=0.52).contains(&peak), "peak {peak}");
+            assert!(y.iter().all(|&y| y >= 0.0));
+            let tops = y.windows(3).filter(|w| w[0] < w[1] && w[1] >= w[2]).count();
+            assert_eq!(tops, peaks);
+            for f in &frames {
+                assert_eq!((f.root.world_pos.0[0], f.root.world_pos.0[2]), (0.0, 0.0));
+                assert_eq!(f.root.facing_yaw, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_key_poses() {
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            let frames = dynamic_jump(&rig, 100.0, 1.8);
+            let pitch = |frame: usize, bone: &str| {
+                let up = Vec3::new(0.0, 1.0, 0.0);
+                let up = frames[frame].palette[joint(&rig, bone).0].transform_dir(up);
+                up.0[2].atan2(up.0[1]).to_degrees()
+            };
+            let arm = |frame: usize, side: &str| {
+                let palette = &frames[frame].palette;
+                let (upper, lower) = (format!("UpperArm_{side}"), format!("LowerArm_{side}"));
+                let elevation = from_down(&rig, palette, &upper, &lower);
+                let bend = palette[joint(&rig, &lower).0]
+                    .mul(&palette[joint(&rig, &upper).0].rigid_inverse());
+                (elevation, Quat::from_mat4_upper3x3(&bend).angle_rad().to_degrees())
+            };
+            let check = |what: &str, v: f64, range: std::ops::RangeInclusive<f64>| {
+                assert!(range.contains(&v), "{name}: {what} is {v}, not in {range:?}");
+            };
+
+            check("crouch lean", pitch(30, "Chest"), 26.0..=30.0);
+            check("launch lean", pitch(51, "Chest"), -7.0..=-5.0);
+            check("apex lean", pitch(80, "Chest"), 10.0..=15.0);
+            check("landing lean", pitch(131, "Chest"), 28.0..=32.0);
+            for frame in [30, 51, 80, 131] {
+                check("head pitch", pitch(frame, "Head"), -10.0..=10.0);
+            }
+            for side in ["L", "R"] {
+                let (elevation, elbow) = arm(0, side);
+                check("relaxed arm", elevation, 14.0..=18.0);
+                check("relaxed elbow", elbow, 10.0..=14.0);
+                // Hands behind the hips in the crouch, in front of them after landing.
+                let hand = |frame: usize| {
+                    let palette = &frames[frame].palette;
+                    joint_pos(&rig, palette, &format!("Hand_{side}"))
+                        .sub(joint_pos(&rig, palette, &format!("Thigh_{side}")))
+                        .0[2]
+                };
+                assert!(hand(30) < -0.1 && hand(131) > 0.1);
+                let peak = (0..180).map(|i| arm(i, side).0).fold(0.0, f64::max);
+                check("arm peak", peak, 100.0..=112.0);
+            }
+
+            // Left leg tucked higher than the right one.
+            let apex = &frames[80].palette;
+            let flexion = |side: &str| {
+                let (thigh, shin) = (format!("Thigh_{side}"), format!("Shin_{side}"));
+                let bend = apex[joint(&rig, &shin).0]
+                    .mul(&apex[joint(&rig, &thigh).0].rigid_inverse());
+                (
+                    from_down(&rig, apex, &thigh, &shin),
+                    Quat::from_mat4_upper3x3(&bend).angle_rad().to_degrees(),
+                )
+            };
+            let (left, right) = (flexion("L"), flexion("R"));
+            assert!(left.0 > right.0 + 15.0, "{name}: {left:?} {right:?}");
+            check("left knee", left.1, 95.0..=108.0);
+            check("right knee", right.1, 62.0..=76.0);
+            let knee = |side: &str| joint_pos(&rig, apex, &format!("Shin_{side}")).0[1];
+            assert!(knee("L") > knee("R") + 0.08);
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_loops_seamlessly() {
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            let frames = dynamic_jump(&rig, 60.0, 5.4);
+            assert_eq!(frames.len(), 324);
+            assert_eq!(frames[0].root.world_pos, Vec3::zero());
+            for i in 0..108 {
+                assert!(frame_diff(&frames[i], &frames[i + 108]) < 1e-6);
+                assert!(frame_diff(&frames[i], &frames[i + 216]) < 1e-6);
+            }
+
+            // Motionless around the seam, on both sides of it.
+            let fine = dynamic_jump(&rig, 1000.0, 3.6);
+            let still = &fine[0];
+            for (i, eps) in [(1799, 1e-5), (1800, 1e-6), (1801, 1e-5)] {
+                assert!(frame_diff(&fine[i], still) < eps, "{name}: frame {i}");
+            }
+            for i in [1799, 1800] {
+                let speed = frame_diff(&fine[i], &fine[i + 1]) * 1000.0;
+                assert!(speed < 0.01, "{name}: speed {speed} at frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_vertical_velocity_is_continuous() {
+        let rig = RigSpec::example_humanoid();
+        let fps = 2000.0;
+        let frames = dynamic_jump(&rig, fps, 1.8);
+        let y: Vec<f64> = frames
+            .iter()
+            .map(|f| f.root.world_pos.0[1] + joint_pos(&rig, &f.palette, "Pelvis").0[1])
+            .collect();
+        // A velocity step would show up as an acceleration of the order of `fps`.
+        for w in y.windows(3) {
+            let accel = (w[2] - 2.0 * w[1] + w[0]) * fps * fps;
+            assert!(accel.abs() < 80.0, "acceleration {accel}");
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_palettes_stay_rigid() {
+        let mut minimal = RigSpec::example_humanoid();
+        minimal.name = "minimal".into();
+        minimal.chains.clear();
+        minimal.parts.clear();
+        minimal.colliders.clear();
+        minimal.followers.clear();
+        let missing = [
+            "shoulder",
+            "arm",
+            "hand",
+            "foot",
+            "toes",
+            "chestspring",
+            "hairback",
+        ];
+        minimal.joints.retain(|j| {
+            let name = j.name.to_ascii_lowercase();
+            !missing.iter().any(|m| name.contains(m))
+        });
+        let mut pelvis_only = minimal.clone();
+        pelvis_only.joints.retain(|j| j.name == "Pelvis");
+        (pelvis_only.chest_bone, pelvis_only.head_bone) = (None, None);
+        // Pelvis, thigh and shin of one side.
+        let mut one_leg = minimal.clone();
+        one_leg
+            .joints
+            .retain(|j| ["Pelvis", "Thigh_L", "Shin_L"].contains(&j.name.as_str()));
+        (one_leg.chest_bone, one_leg.head_bone) = (None, None);
+        let mut no_pelvis = pelvis_only.clone();
+        no_pelvis.joints[0].name = "Root".into();
+        no_pelvis.pelvis_bone = None;
+
+        let presets = RIG_PRESETS.map(|name| RigSpec::from_preset(name).unwrap());
+        let rigs = presets
+            .into_iter()
+            .chain([minimal, pelvis_only, one_leg, no_pelvis]);
+        for rig in rigs {
+            for fps in [60.0, 120.0, 240.0] {
+                for f in dynamic_jump(&rig, fps, 1.8) {
+                    assert_eq!(f.palette.len(), rig.canonical_bone_count);
+                    assert_eq!(f.is_party, rig.is_party);
+                    assert!(f.root.world_pos.is_finite());
+                    f.palette.iter().for_each(assert_orthonormal);
+                    for j in &rig.joints {
+                        let Some(p) = j.parent.filter(|_| j.name != "Pelvis") else {
+                            continue;
+                        };
+                        let pivot = Vec3(j.rest_pivot);
+                        let (own, carried) = (
+                            f.palette[j.id].transform_point(pivot),
+                            f.palette[p].transform_point(pivot),
+                        );
+                        assert_vec(own, carried, 1e-9);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_followers_and_twist_bones() {
+        let mut foll_rig = RigSpec::example_humanoid();
+        foll_rig.followers.extend([
+            crate::rig::FollowerRangeSpec {
+                first_bone: 35,
+                last_bone: 36,
+                leader_bone: 12,
+            },
+            crate::rig::FollowerRangeSpec {
+                first_bone: 37,
+                last_bone: 37,
+                leader_bone: 18,
+            },
+        ]);
+        for f in dynamic_jump(&foll_rig, 60.0, 1.8) {
+            for (bone, leader) in [(35, 12), (37, 18)] {
+                assert_eq!(f.palette[bone], f.palette[leader]);
+                assert_ne!(f.palette[bone], f.palette[1]);
+            }
+        }
+
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            let joints = rig.joint_map();
+            for f in dynamic_jump(&rig, 60.0, 1.8) {
+                for j in rig.joints.iter().filter(|j| j.name.contains("Twist")) {
+                    let limb = joints[&j.parent.unwrap()];
+                    let q = |b: usize| Quat::from_mat4_upper3x3(&f.palette[b]);
+                    let axis = Vec3(limb.rest_tail.unwrap()).sub(Vec3(limb.rest_pivot));
+                    let axis = axis.normalize_or(Vec3::zero());
+                    // Same limb direction, half of the axial twist.
+                    let swing_error = q(j.id).rotate_vec3(axis).sub(q(limb.id).rotate_vec3(axis));
+                    assert!(swing_error.len() < 1e-9, "{name}: {}", j.name);
+                    let twist = |b: usize| {
+                        let r = q(limb.parent.unwrap()).conjugate().mul(q(b));
+                        let along = Vec3::new(r.x, r.y, r.z).dot(axis);
+                        2.0 * (along / r.w).atan()
+                    };
+                    let (own, full) = (twist(j.id), twist(limb.id));
+                    assert!((own - 0.5 * full).abs() < 1e-6, "{name}: {}", j.name);
+                    // No candy-wrap anywhere on the limbs.
+                    assert!(full.abs().to_degrees() < 30.0, "{name}: {} {full}", j.name);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_keeps_feet_on_the_ground() {
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            for f in dynamic_jump(&rig, 120.0, 1.8) {
+                let t = f.time_sec;
+                let flat = t <= 0.34 || t >= 1.18;
+                for side in ["L", "R"] {
+                    let (foot, ankle) = joint(&rig, &format!("Foot_{side}"));
+                    let (toes, ball) = joint(&rig, &format!("Toes_{side}"));
+                    // Sole under the heel, the ball and the toe tips.
+                    let sole = [
+                        (foot, Vec3::new(ankle.0[0], 0.0, ankle.0[2] - 0.04)),
+                        (foot, Vec3::new(ball.0[0], 0.0, ball.0[2])),
+                        (toes, Vec3::new(ball.0[0], 0.0, ball.0[2] + 0.05)),
+                    ];
+                    for (bone, rest) in sole {
+                        let pos = f.palette[bone].transform_point(rest).add(f.root.world_pos);
+                        assert!(pos.0[1] > -0.005, "{name}: {side} sole {pos:?} at {t}");
+                        if flat {
+                            assert_vec(pos, rest, 1e-6);
+                        }
+                    }
+                    // The ball of the foot is the last to leave the ground.
+                    if t <= DJ_TAKEOFF_AT || t >= DJ_TOUCHDOWN_AT {
+                        assert_vec(f.palette[foot].transform_point(ball), ball, 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_shares_the_arm_swing_with_the_clavicle() {
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            let frames = dynamic_jump(&rig, 100.0, DYNAMIC_JUMP_SEC);
+            // `n` relative to `parent`.
+            let rel = |i: usize, parent: &str, n: &str| {
+                let q = |n: &str| Quat::from_mat4_upper3x3(&frames[i].palette[joint(&rig, n).0]);
+                q(parent).conjugate().mul(q(n))
+            };
+            for (s, sx) in SIDES {
+                let [clavicle, arm, forearm] =
+                    ["Shoulder", "UpperArm", "LowerArm"].map(|n| format!("{n}_{s}"));
+                // Forward travel of the outer end of the clavicle: back in the crouch, forward
+                // when the landing arms sweep past the thighs.
+                let reach = |i| {
+                    rel(i, "Chest", &clavicle)
+                        .rotate_vec3(Vec3::new(sx, 0.0, 0.0))
+                        .0[2]
+                };
+                assert!(reach(30) < -0.12, "{s}: {}", reach(30));
+                assert!(reach(131) > 0.2, "{s}: {}", reach(131));
+                for (i, max) in [(30, 37.0), (131, 45.0)] {
+                    let swing = rel(i, &clavicle, &arm).angle_rad().to_degrees();
+                    assert!(swing < max, "{s} frame {i}: {swing}");
+                }
+
+                let takeoff = from_down(&rig, &frames[50].palette, &arm, &forearm);
+                assert!((107.0..=112.0).contains(&takeoff), "{s}: {takeoff}");
+                for (i, range) in [(50, 20.0..=22.0), (80, 41.0..=47.0), (133, 34.0..=38.0)] {
+                    let elbow = rel(i, &arm, &forearm).angle_rad().to_degrees();
+                    assert!(range.contains(&elbow), "{s} frame {i}: {elbow}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_jump_knees_do_not_snap() {
+        for name in RIG_PRESETS {
+            let rig = RigSpec::from_preset(name).unwrap();
+            let fps = 60.0;
+            let frames = dynamic_jump(&rig, fps, DYNAMIC_JUMP_SEC);
+            for (s, _) in SIDES {
+                let [thigh, shin] = ["Thigh", "Shin"].map(|n| joint(&rig, &format!("{n}_{s}")).0);
+                let knee = |f: &MotionFrame| {
+                    let q = |b: usize| Quat::from_mat4_upper3x3(&f.palette[b]);
+                    let bend = q(thigh).conjugate().mul(q(shin));
+                    bend.angle_rad().to_degrees()
+                };
+                for pair in frames.windows(2) {
+                    let speed = (knee(&pair[1]) - knee(&pair[0])) * fps;
+                    let t = pair[1].time_sec;
+                    assert!(speed.abs() < 1500.0, "{s} at {t:.3}: {speed}");
+                }
+            }
+        }
     }
 }

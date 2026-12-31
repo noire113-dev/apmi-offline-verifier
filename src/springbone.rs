@@ -13,6 +13,7 @@ use crate::rig::{JointSpec, NativeBoneMode, PartRemapSpec, RigSpec, SpringChainS
 use crate::xmath::{Mat4, Quat, Vec3};
 use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
+use std::f64::consts::{FRAC_PI_4, TAU};
 use std::iter::successors;
 
 const MIN_SUBSTEP_HZ: f64 = 60.0;
@@ -26,6 +27,8 @@ const COLLISION_TOLERANCE: f64 = 1e-7;
 /// Root moves longer than this within one frame are teleports: the springs are carried along
 /// instead of being hit by the impulse.
 const TELEPORT_JUMP_M: f64 = 0.50;
+/// In-place yaw jumps larger than 45 deg within one frame are also treated as teleports.
+const TELEPORT_YAW_RAD: f64 = FRAC_PI_4;
 
 #[derive(Debug, Clone)]
 pub struct ChainMetrics {
@@ -129,34 +132,47 @@ impl Spring {
                 .add(velocity.mul_scalar(decay))
                 .add(accel.mul_scalar(s * s * 0.5 * (1.0 + decay))),
         );
+        let x_free = x;
 
-        if !self.capsules.is_empty() {
-            let world: Vec<(Vec3, Vec3, f64)> = self
-                .capsules
+        let world_capsules: Vec<(Vec3, Vec3, f64)> = if self.capsules.is_empty() {
+            Vec::new()
+        } else {
+            self.capsules
                 .iter()
                 .map(|c| {
                     let m = palette[c.bone].mul(root_mat);
                     (m.transform_point(c.p0), m.transform_point(c.p1), c.reach)
                 })
-                .collect();
+                .collect()
+        };
+
+        let project_capsules = |x: &mut Vec3| -> bool {
+            if world_capsules.is_empty() {
+                return false;
+            }
+            let mut moved = false;
             // Restoring the length can push the tail back in, hence the iterations.
             for _ in 0..COLLISION_ITERATIONS {
                 let mut hit = false;
-                for &(a, b, reach) in &world {
-                    let q = closest_on_segment(x, a, b);
+                for &(a, b, reach) in &world_capsules {
+                    let q = closest_on_segment(*x, a, b);
                     let d = x.sub(q);
                     if d.len() < reach - COLLISION_TOLERANCE {
-                        let out = goal.sub(q).normalize_or(Vec3::new(0.0, 1.0, 0.0));
-                        x = q.add(d.normalize_or(out).mul_scalar(reach));
+                        let out = capsule_push_dir(a, b, q, goal);
+                        *x = q.add(d.normalize_or(out).mul_scalar(reach));
                         hit = true;
+                        moved = true;
                     }
                 }
                 if !hit {
                     break;
                 }
-                x = on_sphere(x);
+                *x = on_sphere(*x);
             }
-        }
+            moved
+        };
+
+        project_capsules(&mut x);
 
         // Rebuilt from the parent every substep, so no twist can accumulate.
         let mut swing = Quat::shortest_arc(rest, x.sub(h));
@@ -164,9 +180,29 @@ impl Spring {
         if angle > self.limit_rad {
             swing = Quat::identity().slerp(swing, self.limit_rad / angle);
             x = h.add(swing.rotate_vec3(rest));
+            // Re-project against capsules if cone clamping pulled x back inside an intruding collider.
+            if project_capsules(&mut x) {
+                swing = Quat::shortest_arc(rest, x.sub(h));
+            }
         }
 
-        self.prev_tail = start;
+        // Damp velocity spikes from hard constraint projections (capsule pushout / cone clamp) in
+        // the pivot-relative frame so depenetration displacement does not become artificial
+        // `|corr| / s` launch velocity, without braking the parent's carried world velocity.
+        let corr = x.sub(x_free);
+        let corr_len = corr.len();
+        let prev_out = if corr_len > 1e-9 {
+            let n = corr.mul_scalar(1.0 / corr_len);
+            let r_prev = self.cur_tail.sub(self.prev_h);
+            let r_post = x.sub(h);
+            let dr_n = r_post.sub(r_prev).dot(n);
+            let excess = dr_n.max(0.0).min(corr_len);
+            start.add(n.mul_scalar(excess))
+        } else {
+            start
+        };
+
+        self.prev_tail = prev_out;
         self.cur_tail = x;
         self.prev_h = h;
         self.prev_goal = goal;
@@ -177,6 +213,28 @@ impl Spring {
             .mul(&Mat4::translation(h))
             .mul(root_inv)
     }
+}
+
+/// Fallback radial push direction when a tail point coincides with a capsule spine point `q`.
+fn capsule_push_dir(a: Vec3, b: Vec3, q: Vec3, goal: Vec3) -> Vec3 {
+    let ab = b.sub(a);
+    let to_goal = goal.sub(q);
+    let ab_len_sq = ab.len_sq();
+    if ab_len_sq > 1e-18 {
+        let axis = ab.mul_scalar(1.0 / ab_len_sq.sqrt());
+        let radial = to_goal.sub(axis.mul_scalar(to_goal.dot(axis)));
+        if radial.len_sq() > 1e-18 {
+            return radial.normalize_or(Vec3::new(0.0, 1.0, 0.0));
+        }
+        // Goal lies on the capsule axis: pick any unit vector perpendicular to the axis.
+        let basis = if axis.0[1].abs() < 0.9 {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        return axis.cross(basis).normalize_or(Vec3::new(0.0, 1.0, 0.0));
+    }
+    to_goal.normalize_or(Vec3::new(0.0, 1.0, 0.0))
 }
 
 fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
@@ -316,7 +374,7 @@ impl SpringBoneSolver {
         order.sort_by_key(|&b| roles[b] != Role::Core);
 
         Ok(SpringBoneSolver {
-            topo: PaletteTopology::new(&rig),
+            topo: PaletteTopology::with_followers(&rig),
             order,
             roles,
             max_omega: springs.iter().map(|s: &Spring| s.omega).fold(0.0, f64::max),
@@ -385,7 +443,11 @@ impl SpringBoneSolver {
             self.reset(core, root);
         }
         let delta = root.world_pos.sub(self.prev_root.world_pos);
-        if delta.len() > TELEPORT_JUMP_M {
+        let dyaw_raw = root.facing_yaw - self.prev_root.facing_yaw;
+        let dyaw = dyaw_raw - TAU * (dyaw_raw / TAU).round();
+        if delta.len() > TELEPORT_JUMP_M || dyaw.abs() > TELEPORT_YAW_RAD {
+            let old_origin = self.prev_root.world_pos;
+            let rot_y = Mat4::from_root(Vec3::zero(), dyaw);
             for s in &mut self.springs {
                 for p in [
                     &mut s.cur_tail,
@@ -393,10 +455,11 @@ impl SpringBoneSolver {
                     &mut s.prev_h,
                     &mut s.prev_goal,
                 ] {
-                    *p = p.add(delta);
+                    *p = rot_y.transform_dir(p.sub(old_origin)).add(root.world_pos);
                 }
             }
             self.prev_root.world_pos = root.world_pos;
+            self.prev_root.facing_yaw = root.facing_yaw;
         }
 
         let n = self.substep_count(dt, substep_hz);
@@ -449,12 +512,12 @@ impl SpringBoneSolver {
     }
 
     /// Builds a part's bone table from the canonical palette. `attach_matrix` is applied first
-    /// (`A * M[canonical]`). Unmapped part bones are identity.
+    /// (`A * M[canonical]`). Unmapped part bones inherit `attach_matrix` (or identity if absent).
     pub fn scatter_to_part(canonical: &[Mat4], part: &PartRemapSpec) -> Result<Vec<Mat4>> {
         let attach = part.attach_matrix.map(|a| Mat4 {
             r: std::array::from_fn(|row| std::array::from_fn(|col| a[row * 4 + col])),
         });
-        let mut out = vec![Mat4::identity(); part.bone_count];
+        let mut out = vec![attach.unwrap_or_else(Mat4::identity); part.bone_count];
         for map in &part.bone_map {
             let src = canonical.get(map.canonical_bone).with_context(|| {
                 format!(
@@ -497,10 +560,15 @@ impl SpringBoneSolver {
             .map(|chain| {
                 let (mut sum_sq, mut samples) = (0.0, 0usize);
                 let (mut max_error, mut max_displacement) = (0.0f64, 0.0f64);
+                // Measure total chain displacement relative to the chain's rigid root anchor,
+                // not an intermediate moving spring bone.
+                let rigid_anchor = chain.bones.first().and_then(|&b0| parents[b0]);
                 for &bone in &chain.bones {
-                    let Some(tail) = chain_bone_tail(&joints, chain, bone)
-                        .or_else(|| joints.get(&bone).map(|j| Vec3(j.rest_pivot)))
-                    else {
+                    let Some(tail) = chain_bone_tail(&joints, chain, bone).or_else(|| {
+                        joints
+                            .get(&bone)
+                            .map(|j| Vec3(j.rest_pivot).add(Vec3::new(0.0, -0.05, 0.0)))
+                    }) else {
                         continue;
                     };
                     for (s, r) in &frames {
@@ -509,7 +577,7 @@ impl SpringBoneSolver {
                         sum_sq += error * error;
                         samples += 1;
                         max_error = max_error.max(error);
-                        if let Some(p) = parents[bone] {
+                        if let Some(p) = rigid_anchor.or(parents[bone]) {
                             let moved = at.sub(s[p].transform_point(tail)).len() * 1000.0;
                             max_displacement = max_displacement.max(moved);
                         }
@@ -545,6 +613,7 @@ mod tests {
             preset,
             fps: 60.0,
             duration_sec,
+            lock_xz: false,
         };
         build_motion_frames(&spec, rig).unwrap()
     }
@@ -554,6 +623,7 @@ mod tests {
             dt: 1.0 / 60.0,
             time_sec: 0.0,
             root,
+            root_repaired: false,
             palette,
             is_party: false,
         };
@@ -776,6 +846,55 @@ mod tests {
         assert!(teleport < 0.01, "teleport moved the tails by {teleport} mm");
         let hop = displacement(Vec3::new(0.0, 0.15, 0.0));
         assert!(hop > 1.0, "a 0.15 m step must still bounce: {hop} mm");
+
+        // In-place 180-deg yaw teleport must also carry springs without rotational whip.
+        let rest = vec![Mat4::identity(); rig.canonical_bone_count];
+        let flipped = RootPose {
+            world_pos: Vec3::zero(),
+            facing_yaw: std::f64::consts::PI,
+            cb1_valid: true,
+        };
+        let mut yaw_frames = hold(rest.clone(), RootPose::identity(), 10);
+        yaw_frames.extend(hold(rest, flipped, 30));
+        let yaw_out = run(&rig, &yaw_frames, 240.0);
+        let yaw_disp = SpringBoneSolver::compare_palettes_mm(&yaw_out, &yaw_out, &rig)
+            .iter()
+            .map(|m| m.max_displacement_mm)
+            .fold(0.0, f64::max);
+        assert!(yaw_disp < 0.01, "in-place yaw teleport whipped tails by {yaw_disp} mm");
+    }
+
+    #[test]
+    fn intruding_capsule_wins_after_cone_clamp() {
+        let mut rig = wm();
+        let tail = Vec3(rig.joint_map()[&BREAST_L].rest_tail.unwrap());
+        // Place a sphere collider directly on the rest tail so pushing out exceeds the small cone.
+        rig.colliders = vec![CapsuleColliderSpec {
+            name: "intruder".into(),
+            group: "intruder".into(),
+            bone: CHEST,
+            p0_rest: tail.0,
+            p1_rest: tail.0,
+            radius: 0.05,
+        }];
+        for c in &mut rig.chains {
+            c.collider_groups = vec!["intruder".into()];
+            c.angle_limit_deg = 10.0;
+            c.gravity = [0.0; 3];
+        }
+        let reach = 0.05 + rig.chains[0].radius;
+        let frames = hold(
+            vec![Mat4::identity(); rig.canonical_bone_count],
+            RootPose::identity(),
+            30,
+        );
+        let out = run(&rig, &frames, 240.0);
+        let p = out.last().unwrap()[BREAST_L].transform_point(tail);
+        let dist = p.sub(tail).len();
+        assert!(
+            dist > reach - 1e-4,
+            "cone clamp pulled tail back inside intruding capsule: dist={dist} reach={reach}"
+        );
     }
 
     #[test]
@@ -879,6 +998,9 @@ mod tests {
         // The attachment comes first: (1,0,0) -> (0,3,0) -> (7,3,0).
         let p = out[0].transform_point(Vec3::new(1.0, 0.0, 0.0));
         assert!(p.sub(Vec3::new(7.0, 3.0, 0.0)).len() < 1e-12);
+        // Unmapped part bone 1 inherits attach_matrix instead of snapping to Identity.
+        let p_unmapped = out[1].transform_point(Vec3::new(1.0, 0.0, 0.0));
+        assert!(p_unmapped.sub(Vec3::new(0.0, 3.0, 0.0)).len() < 1e-12);
 
         part.bone_map = vec![map(3, 0)];
         assert!(SpringBoneSolver::scatter_to_part(&canonical, &part).is_err());

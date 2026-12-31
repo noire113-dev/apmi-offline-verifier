@@ -1,4 +1,4 @@
-# apmi-offline-verifier v1.4
+# apmi-offline-verifier v1.5
 
 **Headless Hardware DirectX 11 Offline Shader Replay, 25 Semantic Pose Presets, SpringBone Physics, glTF 2.0 Motion Retargeting & Visual Verifier for Unity DX11 / APMI (3DMigoto) FrameAnalysis Dumps**
 
@@ -10,7 +10,24 @@
 
 `apmi-offline-verifier` is a single-binary, zero-GUI Rust tool that replays real Unity DX11 / APMI (3DMigoto) `FrameAnalysis` character draw calls directly on your DirectX 11 GPU — **without launching the game**. Point it at a JSON scene spec containing your `FrameAnalysis` dump, modded vertex/index buffers, texture overrides, or 3DMigoto CB-patch compute shaders, and it renders an in-game-accurate PNG preview — in rest pose, any of **25 built-in rig-agnostic semantic pose presets**, or full multi-frame physics/animation sequences.
 
-## Faster Rendering in v1.4
+## What's New in v1.5
+
+v1.5 builds on v1.4's GPU-resolved batch renderer with new automated QA CLI flags, richer scene controls, and comprehensive DX11 / DLSS / physics / pose hardening — existing v1.4 JSON specs remain fully compatible.
+
+- **Automated QA & Schema CLI Flags**:
+  - `--permute-draws` — renders an extra reversed-opaque-draw-order pass (`<stem>_perm_rev.png`) and prints pixel diff to catch z-fighting and draw-order bugs.
+  - `--lighting-sweep` — renders `day`, `night`, and `indoor` lighting variants (`<stem>_light_{day,night,indoor}.png`) in one invocation.
+  - `--mip-bias <FLOAT>` — explicit `MipLODBias` override within D3D11 `[-16.0, 15.99]` for implicit-LOD wrap and clamp samplers.
+  - `--dump-schema` / `--strict-schema` — emits the full v1.5 `scene.json` JSON Schema or promotes unknown JSON fields from warnings to fatal errors.
+  - `--scene <path>` / `--config <path>` — explicit scene path aliases, plus up-front `--batch` input pre-flight validation (including case-insensitive derived output collision checks across base PNGs, `_perm_rev.png`, `_light_{day,night,indoor}.png`, sequence dirs, CSV, and APMR paths) and friendly directory-argument diagnostics.
+- **New Scene, Camera, Rig & Motion Controls**:
+  - `SceneSpec.transparent_bg` (preserves subpixel foreground alpha in output PNG; incompatible with `dlaa`/`dlss-*` — use `ssaa2x`, `ssaa4x`, `taa`, or `none`), `SceneSpec.clear_color_srgb` (sRGB `[0..255; 3]` background), `shadow_mode: "off"`, and empty/omitted `draws` calibration probes.
+  - `CameraSpec.ortho_height` (true orthographic projection in meters when `> 0`), canonical snake_case `DrawSpec.depth_func` (`greater_equal | greater | equal | always | less_equal | less`, auto-clearing depth to `1.0` and switching projection to Forward-Z when `less_equal`/`less` is active), `vb2`/`vb3` auto-discovery & `.txt` byte-offset support, and null-tolerant `tex_overrides` / `cb2_float4_overrides`.
+  - Declarative `RigSpec.followers` (`{ first_bone, last_bone, leader_bone }`) for unjointed finger/hair/helper ranges, `MotionSpec::Procedural` `lock_xz` & `root_flip_90` (90°/180° root-inversion stress preset), `SequenceSpec.{use_pose_camera, compare_part_id}`, generalized `frame_pattern` (`{:0N}`), and `ArmPose.overhead_deg`.
+- **DX11 / DLSS / Pose / Physics Hardening**:
+  - Fixed HDR readback RTV unbind hazard, DLSS post-evaluate D3D11 state reset + explicit `dlss_auto_exposure: false` preservation (zero double-exposure) + reusable scratch + automatic `R32G8X24_TYPELESS`→`R32_FLOAT` depth-plane copy (`depth_copy.hlsl`), 256 MiB scene-boundary cache eviction with file-stamp validation, `AaMode::None` jitter preservation, `--lighting-sweep` `shadow_mode: "auto"` rebinding, `follow_camera` orthonormal Face SDF yaw rotation, relative scene-parent-first input path resolution, IEEE-strict `skin4`/`skin8` NaN/Inf weight guards + surviving-weight position renormalization, `pose_09`/`pose_15`/`pose_18` arm-angle & floor-grounding fixes + proximal/distal half-correctives + `auto_ground` canonical aliases + unified world-space/ortho/transition `pose_frame::fit_builtin`, APMR dropout `root_repaired` hold & upfront path-aliasing guards, SpringBone in-place yaw teleport (`> 45°`) & post-cone capsule re-projection, `patch_vs_cb1_root` yaw/scale moonwalk fix, and deduplicated Mixamo/VRM/UE/Godot glTF humanoid aliases.
+
+## Fast GPU Pipeline (v1.4+)
 
 Existing scene JSON and CLI commands still work. The default path now resolves HDR and foreground coverage on the GPU when supported, reuses compatible render targets, and overlaps readback with lossless PNG encoding. This applies to a single sequence without any extra flags.
 
@@ -51,7 +68,7 @@ Existing scene JSON and CLI commands still work. The default path now resolves H
 - **Custom Orbit Camera, 6 Real Scene Presets & `follow_camera`**: Orbit around any local-space target (`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), switch instantly between extracted in-game lighting + LUT environments (`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), lock key/rim lighting to the orbit camera (`"follow_camera": true`), or fine-tune sun direction, tint, `char_grade`, `ramp_day`, `shadow_lift`, `ambient_fill`, sheen, and Face SDF head basis.
 - **25 Rig-Agnostic Semantic Pose Presets (`src/pose.rs`, `assets/poses/floor_poses_25.json`)**: Data-driven anatomical pose solver compiled directly into the binary — drives **any** character `RigSpec` across 25 kneeling, all-fours, seated, prone, supine, and side-lying floor poses via CLI (`--pose`, `--pose-camera`, `--list-poses`), static `"pose"` JSON blocks, or animated `"pose_preset"` sequence transitions (`transition_from` / `transition_sec`). Includes straight-down A-pose arm compensation, clavicle auto-sharing, gimbal-free leg flexing, 50% axial swing-twist (`*_Twist*`), 50% half-angle joint corrective helpers (`*_Corrective*` / `*_Half*`), automatic `Y = 0` floor grounding, and per-pose recommended `camera_hint` views.
 - **Data-Driven Hierarchical SpringBone Physics Solver (`src/springbone.rs`, `src/rig.rs`, `src/xmath.rs`)**: Pure-Rust zero-dependency world-space Stormer-Verlet spring-bone solver with automatic substepping (`omega * s <= 0.3`), torso/chest/arm/thigh capsule colliders, cone angle limits, twist-free `shortest_arc` orientation rebuild, teleport guard (`> 0.50 m/frame`), `rigid`/`solver`/`recorded` switching, multi-pose/weight pivot recovery, and multi-part `PartRemapSpec` scattering — completely data-driven via JSON `RigSpec` for any character, hair, skirt, or ribbon chain.
-- **Zero-Dep glTF 2.0 Humanoid Retargeter & CC0 1.0 Core Motion Bundle (`src/gltf_motion.rs`, `assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}`)**: Loads glTF 2.0 animations directly with full root-to-hips FK evaluation, Mirror-X conjugation, A-pose ↔ T-pose arm bind-offset compensation, swing-twist axial twist distribution (preventing knee/elbow candy-wrapping), procedural `dynamic_jump` (1.8 s seamless full-body in-place jump), and built-in `gltf_jump_sequence` (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`). Ships with a lightweight 380 KB 7-clip CC0-1.0 bundle (`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`).
+- **Zero-Dep glTF 2.0 Humanoid Retargeter & CC0 1.0 Core Motion Bundle (`src/gltf_motion.rs`, `assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}`)**: Loads glTF 2.0 animations directly (supporting Rigify `DEF-*`, Mixamo, VRM, Unreal, and Godot node aliases) with full root-to-hips FK evaluation (including negative-det reflected matrices), Mirror-X conjugation, A-pose ↔ T-pose arm bind-offset compensation, singularity-guarded swing-twist axial distribution (preventing knee/elbow candy-wrapping), procedural `dynamic_jump` and `root_flip_90`, and built-in `gltf_jump_sequence` (`Idle_Loop → Jump_Start → Jump_Loop + parabolic world_y → Jump_Land → Idle_Loop`). Ships with a lightweight 380 KB 7-clip CC0-1.0 bundle (`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`).
 - **DX11 GPU Skinning + Persistent Custom Physics CS Sequence Runner (`src/skinning.rs`, `src/sequence.rs`, `src/motion.rs`)**: Combines CPU SpringBone bone palettes with optional user-supplied GPU Pass-1 persistent physics CS (`u6` `PhysState`, dispatched strictly 1×/frame) and Pass-2 GPU skinning CS (`u7` bound directly as VB0 with zero CPU readback, plus built-in 4-bone/8-bone fallback), dynamic `vs-cb1` root translation/yaw patching, `APMR v1` recorded ring playback (including multi-character `filter_part_id`/`filter_bone_count`), CSV displacement telemetry, and `--compare-apmr` calibration metrics.
 
 ---
@@ -178,15 +195,21 @@ cargo build --release
 Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]
 
 Options:
+  --scene, --config <path>          Explicit alias for a scene JSON path
   --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>
-  --batch                           Reuse fixed inputs across independent scenes
+  --batch                           Reuse fixed inputs across independent scenes (up-front pre-flight check)
   --profile                         Print stage timings and resolve path to stderr
   --compact-png                     Use the previous lossless PNG compression settings
   --cpu-resolve                     Use the CPU reference path for AA resolve
   --bloom <auto|off|FLOAT>          (default: auto = 1.0x)
+  --mip-bias <FLOAT>                Explicit MipLODBias override [-16.0, 15.99] for wrap & clamp samplers
+  --permute-draws                   Also render reversed opaque draw-order <stem>_perm_rev.png + pixel diff
+  --lighting-sweep                  Also render day, night, and indoor variants <stem>_light_{day,night,indoor}.png
+  --dump-schema                     Print full scene.json JSON Schema and exit 0
+  --strict-schema                   Treat unknown JSON fields as fatal errors instead of warnings
   --shader-dir <path>               (default: <exe_dir>\shaders or .\shaders)
   --shader-cache-dir <path>         (optional fallback ShaderCache for *_regex.bin)
-  --dlss-dir <path>                 (default: <exe_dir> or .)
+  --dlss-dir <path>                 (default: <exe_dir> or APMI_DLSS_DIR)
   --dlss-preset <K|J|L|M|default>   (default: K, DLSS 4 Transformer)
   --dlss-auto-exposure <true|false> (default: false)
   --dlss-jitter-sign <1|-1>         (default: 1)
@@ -272,7 +295,7 @@ See [`examples/scene.example.json`](examples/scene.example.json) for a static te
   - **25 Built-In Semantic Pose Presets** ([`assets/poses/floor_poses_25.json`](assets/poses/floor_poses_25.json)): `pose_01`..`pose_25` (kneeling, all-fours, seated, prone, supine, side-lying) — usable via `--pose`, static `"pose"` JSON blocks, or `"type": "pose_preset"` sequence transitions.
   - **Bundled CC0 1.0 glTF 2.0 Pack** ([`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf), `380 KB`): `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`
   - **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**: `Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y) → Jump_Land → Idle_Loop`
-  - **Built-In Procedural Presets (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`, `dynamic_jump`
+  - **Built-In Procedural Presets (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`, `dynamic_jump`, `root_flip_90` (with optional `"lock_xz": true`)
 - **Single-Pose Scene Template**: [`examples/pose.example.json`](examples/pose.example.json)
 - **Jump Sequence Scene Template**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json)
 - **Custom Character `RigSpec` Template**: [`examples/rig.example.json`](examples/rig.example.json) (100% character-agnostic JSON defining joints, `*_Twist*` / `*_Corrective*` helpers, chest/hair/skirt/ribbon spring chains, and capsule colliders; a synthetic 40-bone smoke-test rig is also available via `"rig": { "preset": "example_humanoid" }`)

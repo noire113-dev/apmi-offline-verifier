@@ -1,4 +1,4 @@
-# apmi-offline-verifier v1.4
+# apmi-offline-verifier v1.5
 
 **Unity DX11 / APMI (3DMigoto) FrameAnalysis 덤프용 헤드리스 하드웨어 DirectX 11 오프라인 셰이더 리플레이 · 범용 시맨틱 포즈 프리셋 25종 · SpringBone 계층 물리 · glTF 2.0 모션 리타게팅 검증 도구**
 
@@ -10,7 +10,24 @@
 
 `apmi-offline-verifier`는 **게임을 실행하지 않고도** Unity DX11 / APMI (3DMigoto) `FrameAnalysis` 덤프의 캐릭터 드로우 콜을 실제 DirectX 11 GPU 위에서 그대로 오프라인 재생해 PNG 프리뷰를 렌더링하는 초경량 Rust CLI 도구입니다. JSON 씬 명세에 `FrameAnalysis` 덤프 경로, 수정한 버텍스/인덱스 버퍼, 텍스처 오버라이드, 3DMigoto CB 패치 컴퓨트 셰이더를 지정하면 기본 자세, **25종 내장 범용 포즈 프리셋**, 또는 멀티 프레임 물리·애니메이션 시퀀스를 인게임과 동일한 셰이더 품질로 확인할 수 있습니다.
 
-## v1.4 렌더링 최적화와 사용법
+## v1.5 주요 신규 기능 및 안정화
+
+v1.5는 v1.4의 GPU 축소·병렬 파이프라인 위에 자동 QA용 CLI 플래그, 확장 씬/카메라/리그 제어, 그리고 DX11·DLSS·물리·포즈 전반의 안정화 수정 사항을 통합했습니다. 기존 v1.4 JSON 파일은 수정 없이 그대로 동작합니다.
+
+- **자동 QA & 스키마 CLI 옵션**:
+  - `--permute-draws` — 불투명 드로우 순서를 뒤집은 `<stem>_perm_rev.png`를 추가 렌더링하고 픽셀 차이를 출력해 z-fighting·드로우 순서 결함을 즉시 탐지합니다.
+  - `--lighting-sweep` — 한 번의 실행으로 `day`, `night`, `indoor` 조명 변형(`<stem>_light_{day,night,indoor}.png`)을 함께 생성합니다.
+  - `--mip-bias <FLOAT>` — wrap·clamp 샘플러의 `MipLODBias`를 D3D11 허용 범위(`[-16.0, 15.99]`) 내에서 명시적으로 덮어씁니다.
+  - `--dump-schema` / `--strict-schema` — v1.5 전체 `scene.json` JSON 스키마를 출력하거나, 알 수 없는 JSON 필드를 경고 대신 치명적 오류로 차단합니다.
+  - `--scene <path>` / `--config <path>` — 씬 JSON 경로 명시적 별칭, `--batch` 사전 입력 파일 점검(기본 PNG·`_perm_rev.png`·`_light_{day,night,indoor}.png`·시퀀스 폴더·CSV·APMR 대소문자 무시 충돌 사전 차단 포함), 디렉터리 인자 친절 오류 진단.
+- **신규 씬·카메라·리그·모션 필드**:
+  - `SceneSpec.transparent_bg`(출력 PNG에 서브픽셀 전경 알파 보존; `dlaa`/`dlss-*`와 병용 불가 — `ssaa2x`/`ssaa4x`/`taa`/`none` 사용), `SceneSpec.clear_color_srgb`(sRGB `[0..255; 3]` 배경 지정), `shadow_mode: "off"`, 빈 `draws` 캘리브레이션 프로브 허용.
+  - `CameraSpec.ortho_height`(`> 0`일 때 미터 단위 정사영 투영), 소문자 스네이크케이스 `DrawSpec.depth_func`(`greater_equal | greater | equal | always | less_equal | less`, `less_equal`/`less` 사용 시 깊이 클리어 `1.0` 및 Forward-Z 투영 자동 전환), `vb2`/`vb3` 자동 탐색 및 `.txt` 바이트 오프셋 지원, null 허용 `tex_overrides` / `cb2_float4_overrides`.
+  - 선언형 `RigSpec.followers`(`{ first_bone, last_bone, leader_bone }`) 팔로워 본 범위 지정, `MotionSpec::Procedural` `lock_xz` 및 `root_flip_90`(90°/180° 루트 반전 스트레스 프리셋), `SequenceSpec.{use_pose_camera, compare_part_id}`, 일반화된 `frame_pattern`(`{:0N}`), `ArmPose.overhead_deg`.
+- **DX11 / DLSS / 포즈 / 물리 안정화**:
+  - HDR 리드백 직전 RTV 언바인드, DLSS 평가 후 D3D11 상태 초기화·명시적 `dlss_auto_exposure: false` 존중(이중 노출 방지)·스크래치 재사용·`R32G8X24_TYPELESS`→`R32_FLOAT` 뎁스 플레인 자동 복사(`depth_copy.hlsl`), 씬 경계 256 MiB 캐시 상한·파일 타임스탬프 무효화, `AaMode::None` 지터 보존, `--lighting-sweep` 시 `shadow_mode: "auto"` 자동 리바인딩, `follow_camera` 시 직교 정규화 Face SDF 헤드 베이시스 회전, `scene_path.parent()` 우선 상대 경로 해석, IEEE 엄격 `skin4`/`skin8` NaN/Inf 웨이트 가드 및 생존 웨이트 위치 재정규화, `pose_09`/`pose_15`/`pose_18` 팔 각도·바닥 접지 수정 및 근위/원위 반각 보정본 지원·`auto_ground` 별칭 정규화·월드/정사영/전환 통합 `pose_frame::fit_builtin`, APMR 드롭아웃 `root_repaired` 유지 및 시퀀스 경로 에일리어싱 사전 검증, SpringBone 제자리 요 텔레포트(`> 45°`)·원뿔 클램프 후 캡슐 재투영, `patch_vs_cb1_root` 회전/스케일 문워크 수정, 중복 방지 Mixamo/VRM/UE/Godot glTF 본 별칭 지원.
+
+## 고속 GPU 파이프라인 (v1.4+)
 
 기존 JSON과 실행 명령을 그대로 사용할 수 있습니다. 지원되는 GPU에서 HDR 축소와 전경 판정을 처리하고, 같은 조건의 렌더 타깃을 재사용합니다. GPU에서 프레임을 읽는 동안 이전 프레임을 무손실 PNG로 압축합니다. 시퀀스 한 개를 실행할 때도 이 최적화가 기본으로 적용됩니다.
 
@@ -51,7 +68,7 @@
 - **자유 궤도 카메라, 6종 실기 조명·LUT 프리셋 & `follow_camera`**: 캐릭터 로컬 좌표 기준 자유 회전/줌 카메라(`yaw_deg`, `pitch_deg`, `distance`, `fov_deg`, `roll_deg`), 인게임 실측 추출 환경 프리셋(`"preset": "dump" | "day" | "night" | "menu" | "dorm" | "indoor" | "party"`), 카메라 회전 추적 조명(`"follow_camera": true`), 그리고 태양 방향·색상·`char_grade`·`ramp_day`·`shadow_lift`·`ambient_fill`·신(sheen)·얼굴 SDF 헤드 베이시스(`head_forward`/`head_right`) 정밀 제어를 지원합니다.
 - <strong>전 캐릭터 범용 시맨틱 포즈 프리셋 25종 (<code>src/pose.rs</code>, <code>assets/poses/floor_poses_25.json</code>)</strong>: 바이너리에 직접 내장된 데이터 드리븐 해부학적 포즈 엔진으로, 어떤 휴머노이드 캐릭터 `RigSpec`에도 무릎 꿇기·네발 기기·앉기·엎드리기·눕기·옆으로 눕기 등 **25종 바닥 포즈**를 즉시 적용합니다. CLI(`--pose`, `--pose-camera`, `--list-poses`), 단일 정지 컷(`"pose"` 블록), 부드러운 전환 시퀀스(`"type": "pose_preset"`, `transition_from`/`transition_sec`)를 모두 지원하며 A-포즈 상완 보정, 쇄골 자동 분담, 짐벌락 없는 다리 굴곡, 50% 축방향 트위스트(`*_Twist*`), 50% 반각 관절 보정본(`*_Corrective*` / `*_Half*`), `Y = 0` 자동 바닥 접지, 포즈별 권장 카메라(`camera_hint`)를 포함합니다.
 - <strong>전 캐릭터 범용 계층 SpringBone 물리 솔버 (<code>src/springbone.rs</code>, <code>src/rig.rs</code>, <code>src/xmath.rs</code>)</strong>: 외부 의존성 없는 순수 Rust 월드 공간 Stormer-Verlet 스프링본 솔버로, 자동 서브스텝(`omega * s <= 0.3`), 몸통/가슴/팔/허벅지 캡슐 충돌체, 원뿔 각도 제한, 트위스트 누적 없는 `shortest_arc` 재조립, 텔레포트 가드(`> 0.50 m/frame`), `rigid`/`solver`/`recorded` 모드 전환, 다중 포즈·웨이트 기반 피벗 역산, 멀티 파츠 리맵(`PartRemapSpec`)을 제공합니다. 특정 캐릭터에 종속되지 않고 JSON `RigSpec`만으로 가슴·머리카락·치마·리본 등 모든 본 체인을 구동합니다.
-- <strong>무의존성 glTF 2.0 휴머노이드 리타게터 & CC0 1.0 코어 모션 번들 (<code>src/gltf_motion.rs</code>, <code>assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}</code>)</strong>: 루트-힙 전체 FK 선평가, Mirror-X 공액 변환, A-포즈 ↔ T-포즈 상완 바인드 오프셋 보정, 스윙-트위스트 분해 기반 축방향 트위스트 분배(무릎/팔꿈치 꼬임 방지), 절차적 전신 제자리 점프(`dynamic_jump`, 1.8초 심리스 루프), 제자리 점프 시퀀스(`gltf_jump_sequence`: `Idle_Loop → Jump_Start → Jump_Loop + 포물선 world_y → Jump_Land → Idle_Loop`)를 내장했습니다. 경량 380 KB 7종 CC0-1.0 모션 번들(`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`)을 함께 포함합니다.
+- <strong>무의존성 glTF 2.0 휴머노이드 리타게터 & CC0 1.0 코어 모션 번들 (<code>src/gltf_motion.rs</code>, <code>assets/motions/cc0_quaternius/apmi_cc0_core7.{gltf,bin}</code>)</strong>: Rigify `DEF-*`, Mixamo, VRM, Unreal, Godot 본 별칭을 지원하며 루트-힙 전체 FK 선평가(음수 행렬식 반사 포함), Mirror-X 공액 변환, A-포즈 ↔ T-포즈 상완 바인드 오프셋 보정, 특이점 가드가 적용된 스윙-트위스트 분해(무릎/팔꿈치 꼬임 방지), 절차적 `dynamic_jump`·`root_flip_90`, 제자리 점프 시퀀스(`gltf_jump_sequence`: `Idle_Loop → Jump_Start → Jump_Loop + 포물선 world_y → Jump_Land → Idle_Loop`)를 내장했습니다. 경량 380 KB 7종 CC0-1.0 모션 번들(`Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`)을 함께 포함합니다.
 - <strong>DX11 GPU 스키닝 + 커스텀 물리 CS 시퀀스 러너 (<code>src/skinning.rs</code>, <code>src/sequence.rs</code>, <code>src/motion.rs</code>)</strong>: CPU SpringBone 본 행렬 결과에 사용자 커스텀 GPU Pass 1 물리 CS(`u6` `PhysState`, 프레임당 정확히 1회 디스패치)와 Pass 2 GPU 스키닝 CS(`u7`을 제로 리드백으로 VB0 직결, 기본 4본/8본 폴백 내장), 동적 `vs-cb1` 루트 이동·회전 패치, `APMR v1` 녹화본 재생(다중 캐릭터 `filter_part_id`/`filter_bone_count` 자동 추출 지원), CSV 변위 로그 및 `--compare-apmr` 정밀 비교를 통합 실행합니다.
 
 ---
@@ -178,15 +195,21 @@ cargo build --release
 Usage: apmi-offline-verifier [OPTIONS] <scene.json> [scene2.json ...]
 
 Options:
+  --scene, --config <path>          씬 JSON 경로 명시적 별칭
   --aa <none|ssaa2x|ssaa4x|taa|dlaa|dlss-quality|dlss-balanced|dlss-perf|dlss-ultra-perf>
-  --batch                           독립 장면 사이에서 고정된 입력 재사용
+  --batch                           독립 장면 사이에서 고정된 입력 재사용 (사전 입력 파일 점검 포함)
   --profile                         단계별 시간과 처리 경로를 표준 오류에 출력
   --compact-png                     기존 무손실 PNG 압축 방식 사용
   --cpu-resolve                     AA 축소·누적에 CPU 비교 경로 사용
   --bloom <auto|off|FLOAT>          (기본값: auto = 1.0x)
+  --mip-bias <FLOAT>                wrap·clamp 샘플러 MipLODBias 명시적 덮어쓰기 [-16.0, 15.99]
+  --permute-draws                   불투명 드로우 역순 <stem>_perm_rev.png 추가 렌더링 + 픽셀 차이 출력
+  --lighting-sweep                  day, night, indoor 조명 변형 <stem>_light_{day,night,indoor}.png 추가 렌더링
+  --dump-schema                     전체 scene.json JSON 스키마 출력 후 종료
+  --strict-schema                   알 수 없는 JSON 필드를 경고 대신 치명적 오류로 처리
   --shader-dir <path>               (기본값: <exe_dir>\shaders 또는 .\shaders)
   --shader-cache-dir <path>         (*_regex.bin 보조 ShaderCache 폴더)
-  --dlss-dir <path>                 (기본값: <exe_dir> 또는 .)
+  --dlss-dir <path>                 (기본값: <exe_dir> 또는 APMI_DLSS_DIR)
   --dlss-preset <K|J|L|M|default>   (기본값: K, DLSS 4 Transformer)
   --dlss-auto-exposure <true|false> (기본값: false)
   --dlss-jitter-sign <1|-1>         (기본값: 1)
@@ -272,7 +295,7 @@ Options:
   - **내장 범용 포즈 프리셋 25종** ([`assets/poses/floor_poses_25.json`](assets/poses/floor_poses_25.json)): `pose_01`..`pose_25` (무릎 꿇기·네발 자세·앉기·엎드리기·눕기·옆으로 눕기) — `--pose`, 정지 `"pose"` 블록, `"type": "pose_preset"` 시퀀스 전환 지원
   - **동봉 CC0 1.0 glTF 2.0 7종 팩** ([`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf), `380 KB`): `Idle_Loop`, `Walk_Loop`, `Sprint_Loop`, `Jump_Start`, `Jump_Loop`, `Jump_Land`, `Dance_Loop`
   - **내장 복합 점프 시퀀스 (`"type": "gltf_jump_sequence"`)**: `Idle_Loop → Jump_Start → Jump_Loop (+ 포물선 world_y) → Jump_Land → Idle_Loop`
-  - **내장 절차적 모션 6종 (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`, `dynamic_jump`
+  - **내장 절차적 모션 7종 (`"type": "procedural"`)**: `idle`, `jump`, `walk`, `turn360`, `jump_walk_turn`, `dynamic_jump`, `root_flip_90` (`"lock_xz": true` 지원)
 - **단일 포즈 씬 템플릿**: [`examples/pose.example.json`](examples/pose.example.json)
 - **점프 시퀀스 씬 템플릿**: [`examples/sequence_jump.example.json`](examples/sequence_jump.example.json)
 - **커스텀 캐릭터 `RigSpec` 템플릿**: [`examples/rig.example.json`](examples/rig.example.json) (특정 캐릭터 프리셋 없이 100% 범용 JSON으로 `*_Twist*`/`*_Corrective*` 보조본, 가슴·머리카락·치마·리본 체인, 캡슐 충돌체를 정의; 스모크 테스트용 합성 40본 리그 `"rig": { "preset": "example_humanoid" }` 지원)

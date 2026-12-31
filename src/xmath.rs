@@ -66,9 +66,21 @@ impl Vec3 {
     }
 
     pub fn clamp_len(self, max_len: f64) -> Vec3 {
-        let l = self.len();
-        if l > max_len && l > 0.0 {
-            self.mul_scalar(max_len.max(0.0) / l)
+        if !self.is_finite() || max_len.is_nan() || max_len <= 0.0 {
+            return Vec3::zero();
+        }
+        if !max_len.is_finite() {
+            return self;
+        }
+        let m = self.0[0].abs().max(self.0[1].abs()).max(self.0[2].abs());
+        if m == 0.0 {
+            return self;
+        }
+        let scaled = self.mul_scalar(1.0 / m);
+        let unit_len = scaled.len();
+        let l = m * unit_len;
+        if !l.is_finite() || l > max_len {
+            scaled.mul_scalar(max_len / unit_len)
         } else {
             self
         }
@@ -137,8 +149,11 @@ impl Quat {
         self.vec().dot(o.vec()) + self.w * o.w
     }
 
-    /// Identity when `axis` is ~0.
+    /// Identity when `axis` is ~0 or `rad` is non-finite.
     pub fn from_axis_angle(axis: Vec3, rad: f64) -> Self {
+        if !rad.is_finite() {
+            return Quat::identity();
+        }
         let axis = axis.normalize_or(Vec3::zero());
         if axis == Vec3::zero() {
             return Quat::identity();
@@ -395,22 +410,42 @@ impl Mat4 {
 
     /// General affine inverse (last column assumed `[0,0,0,1]`). `None` when singular/non-finite.
     pub fn affine_inverse(&self) -> Option<Mat4> {
-        let (a, b, c) = (self.row3(0), self.row3(1), self.row3(2));
-        let (bc, ca, ab) = (b.cross(c), c.cross(a), a.cross(b));
-        let det = a.dot(bc);
-        let scale = a.len() * b.len() * c.len();
-        if !det.is_finite() || !scale.is_finite() || det.abs() <= 1e-12 * scale {
+        let (a, b, c, tr) = (self.row3(0), self.row3(1), self.row3(2), self.row3(3));
+        if !(a.is_finite() && b.is_finite() && c.is_finite() && tr.is_finite()) {
             return None;
         }
-        let k = 1.0 / det;
+        let max_abs = |v: Vec3| v.0[0].abs().max(v.0[1].abs()).max(v.0[2].abs());
+        let (sa, sb, sc) = (max_abs(a), max_abs(b), max_abs(c));
+        if sa <= 0.0 || sb <= 0.0 || sc <= 0.0 {
+            return None;
+        }
+        // Row-normalize before cofactors/determinant so extreme scales (>1e103 or <1e-103)
+        // cannot overflow or underflow `det` and `scale`.
+        let (an, bn, cn) = (
+            a.mul_scalar(1.0 / sa),
+            b.mul_scalar(1.0 / sb),
+            c.mul_scalar(1.0 / sc),
+        );
+        let (bc, ca, ab) = (bn.cross(cn), cn.cross(an), an.cross(bn));
+        let det_n = an.dot(bc);
+        let scale_n = an.len() * bn.len() * cn.len();
+        if !det_n.is_finite() || !scale_n.is_finite() || det_n.abs() <= 1e-12 * scale_n {
+            return None;
+        }
+        let ka = 1.0 / (det_n * sa);
+        let kb = 1.0 / (det_n * sb);
+        let kc = 1.0 / (det_n * sc);
         let rows = [
-            Vec3::new(bc.0[0], ca.0[0], ab.0[0]).mul_scalar(k),
-            Vec3::new(bc.0[1], ca.0[1], ab.0[1]).mul_scalar(k),
-            Vec3::new(bc.0[2], ca.0[2], ab.0[2]).mul_scalar(k),
+            Vec3::new(bc.0[0] * ka, ca.0[0] * kb, ab.0[0] * kc),
+            Vec3::new(bc.0[1] * ka, ca.0[1] * kb, ab.0[1] * kc),
+            Vec3::new(bc.0[2] * ka, ca.0[2] * kb, ab.0[2] * kc),
         ];
+        if !rows.iter().all(|r| r.is_finite()) {
+            return None;
+        }
         let inv = Mat4::from_rows3(rows, Vec3::zero());
-        let t = inv.transform_dir(self.row3(3)).mul_scalar(-1.0);
-        (t.is_finite() && rows.iter().all(|r| r.is_finite())).then(|| Mat4::from_rows3(rows, t))
+        let t = inv.transform_dir(tr).mul_scalar(-1.0);
+        t.is_finite().then(|| Mat4::from_rows3(rows, t))
     }
 
     /// Character root matrix, matching the `phys_spring*.hlsl` yaw convention:
@@ -527,6 +562,15 @@ mod tests {
         assert_eq!(v.lerp(up, 1.0), up);
         assert_eq!(Vec3::from_f32_arr(v.to_f32_arr()), v);
         assert_eq!(serde_json::to_string(&v).unwrap(), "[3.0,0.0,4.0]");
+        // Non-finite and extreme-magnitude guards for clamp_len / from_axis_angle.
+        assert_eq!(v.clamp_len(f64::INFINITY), v);
+        assert_eq!(v.clamp_len(f64::NAN), Vec3::zero());
+        assert_eq!(v.clamp_len(-1.0), Vec3::zero());
+        assert_eq!(Vec3::new(f64::INFINITY, 0.0, 0.0).clamp_len(1.0), Vec3::zero());
+        assert_eq!(Vec3::new(f64::INFINITY, 0.0, 0.0).clamp_len(f64::INFINITY), Vec3::zero());
+        assert_vec(Vec3::new(1e200, 0.0, 0.0).clamp_len(2.0), Vec3::new(2.0, 0.0, 0.0), 1e-12);
+        assert_eq!(Quat::from_axis_angle(up, f64::NAN), Quat::identity());
+        assert_eq!(Quat::from_axis_angle(up, f64::INFINITY), Quat::identity());
     }
 
     #[test]
@@ -654,6 +698,16 @@ mod tests {
         let mut flat = m;
         flat.r[2] = flat.r[1];
         assert!(flat.affine_inverse().is_none());
+
+        // Extreme uniform scales beyond 1e103 must not overflow det/scale.
+        for s in [1e150_f64, 1e-150_f64] {
+            let mut big = Mat4::identity();
+            for i in 0..3 {
+                big.r[i][i] = s;
+            }
+            let inv = big.affine_inverse().expect("extreme-scale affine_inverse");
+            assert_mat(&big.mul(&inv), &Mat4::identity(), 1e-12);
+        }
     }
 
     #[test]

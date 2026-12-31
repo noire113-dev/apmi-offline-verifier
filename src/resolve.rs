@@ -124,11 +124,20 @@ impl Drop for Mapped<'_> {
 
 fn history(dx: &Dx11Renderer, w: u32, h: u32) -> Result<ID3D11UnorderedAccessView> {
     // Accum = 4 binary64 values (two uint4) and one uint coverage count.
-    let stride = 36;
+    let stride: u32 = 36;
+    let pixels = (w as u64)
+        .checked_mul(h as u64)
+        .context("temporal history pixel count overflow")?;
+    let num_elements = u32::try_from(pixels)
+        .ok()
+        .filter(|&n| n > 0)
+        .context("temporal history dimensions invalid or too large")?;
+    let byte_width = pixels
+        .checked_mul(stride as u64)
+        .and_then(|b| u32::try_from(b).ok())
+        .context("temporal history too large")?;
     let desc = D3D11_BUFFER_DESC {
-        ByteWidth: (w * h)
-            .checked_mul(stride)
-            .context("temporal history too large")?,
+        ByteWidth: byte_width,
         Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
         MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
@@ -141,7 +150,7 @@ fn history(dx: &Dx11Renderer, w: u32, h: u32) -> Result<ID3D11UnorderedAccessVie
         Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
             Buffer: D3D11_BUFFER_UAV {
                 FirstElement: 0,
-                NumElements: w * h,
+                NumElements: num_elements,
                 Flags: 0,
             },
         },
@@ -239,7 +248,7 @@ impl Resolver {
             color,
             stats,
             readback,
-            constants: dx.create_dynamic_cb(32)?,
+            constants: dx.create_dynamic_cb(48)?,
             history: if temporal {
                 Some(history(dx, w, h)?)
             } else {
@@ -257,7 +266,7 @@ impl Resolver {
         samples: u32,
     ) -> Result<()> {
         let clear = scene.clear_color;
-        let config = [
+        let config: [u32; 12] = [
             clear[0].to_bits(),
             clear[1].to_bits(),
             clear[2].to_bits(),
@@ -266,6 +275,10 @@ impl Resolver {
             self.h,
             frame,
             samples,
+            u32::from(scene.transparent_bg),
+            0,
+            0,
+            0,
         ];
         // All eight words are initialized. The shader reads their raw bits.
         dx.update_dynamic_cb(&self.constants, unsafe {
@@ -277,6 +290,12 @@ impl Resolver {
                 .CreateShaderResourceView(source, None, Some(&mut src))?;
             let ctx = &dx.ctx;
             ctx.OMSetRenderTargets(None, None);
+            // Clear all 8 CS UAV slots u0..u7 BEFORE binding `source` as SRV t0 so a prior
+            // compute pass (e.g. NGX DLSS writing `dlss_out` via UAV) never triggers a D3D11
+            // simultaneous SRV/UAV hazard that silently unbinds t0 to NULL.
+            let empty_uavs: [Option<ID3D11UnorderedAccessView>; 8] =
+                [None, None, None, None, None, None, None, None];
+            ctx.CSSetUnorderedAccessViews(0, 8, Some(empty_uavs.as_ptr()), None);
             ctx.CSSetShader(&self.shader, None);
             ctx.CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.CSSetShaderResources(0, Some(&[src]));

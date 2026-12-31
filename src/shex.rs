@@ -47,9 +47,18 @@ pub struct PsReflection {
     /// Sun color float4 register in `cb0` (`Some(2700)` or `Some(2702)` for Face-HairShadow).
     pub sun_color_reg: Option<usize>,
     /// True when the PS is a `ColorMask 0` depth/stencil-only pass (`dcl_output` absent, or
-    /// zero constant buffers with only literal `(0,0,0,0)` / `(1,1,1,1)` written to `o0`,
-    /// e.g. `9887d1a165def2c5-ps`, `d58870dfd6d912e5-ps`, `db2546e497126574-ps`).
+    /// zero constant buffers with only literal `(0,0,0,0)` written to `o0`,
+    /// e.g. `d58870dfd6d912e5-ps`, `db2546e497126574-ps`).
+    /// Valid constant-color unlit PS passes writing non-zero literals are NOT flagged.
     pub is_color_mask_zero_ps: bool,
+    /// Minimum required float4 register count per constant buffer slot `cb0..cb13`
+    /// (`0` if slot is neither declared nor accessed).
+    pub cb_max_vec4: [u32; 14],
+    /// For each texture slot `t0..t31`, bitmask of non-comparison sampler slots `s0..s15`
+    /// observed sampling `t#` in `sample*` / `gather4*` instructions.
+    pub tex_to_samplers: [u16; 32],
+    /// Bitmask of sampler slots `s0..s15` observed sampling with mesh vertex input (`v*`) coords.
+    pub v_coord_samplers: u16,
 }
 
 // D3D10 / D3D11 Shader Model 4/5 opcode constants (`d3d11TokenizedProgramFormat.hpp`).
@@ -58,6 +67,7 @@ const OP_DP2: u32 = 15;
 const OP_DP3: u32 = 16;
 const OP_DP4: u32 = 17;
 const OP_EQ: u32 = 24;
+const OP_IMUL: u32 = 38;
 const OP_MIN: u32 = 51;
 const OP_CUSTOMDATA: u32 = 53;
 const OP_MOV: u32 = 54;
@@ -70,6 +80,9 @@ const OP_SAMPLE_C_LZ: u32 = 71;
 const OP_SAMPLE_L: u32 = 72;
 const OP_SAMPLE_D: u32 = 73;
 const OP_SAMPLE_B: u32 = 74;
+const OP_SINCOS: u32 = 77;
+const OP_UDIV: u32 = 78;
+const OP_UMUL: u32 = 81;
 const OP_DCL_RESOURCE: u32 = 88;
 const OP_DCL_CONSTANT_BUFFER: u32 = 89;
 const OP_DCL_SAMPLER: u32 = 90;
@@ -78,6 +91,7 @@ const OP_GATHER4: u32 = 109;
 const OP_GATHER4_C: u32 = 126;
 const OP_GATHER4_PO: u32 = 127;
 const OP_GATHER4_PO_C: u32 = 128;
+const OP_DCL_THREAD_GROUP: u32 = 155;
 const OP_DCL_RESOURCE_RAW: u32 = 161;
 const OP_DCL_RESOURCE_STRUCTURED: u32 = 162;
 
@@ -92,6 +106,7 @@ const OPERAND_IMMEDIATE64: u32 = 5;
 const OPERAND_SAMPLER: u32 = 6;
 const OPERAND_RESOURCE: u32 = 7;
 const OPERAND_CONSTANT_BUFFER: u32 = 8;
+const OPERAND_NULL: u32 = 13;
 
 // Resource dimensions (`D3D10_SB_RESOURCE_DIMENSION`).
 const RES_DIM_TEXTURECUBE: u32 = 6;
@@ -322,10 +337,80 @@ fn parse_operand(toks: &[u32], mut pos: usize, end: usize, depth: u8) -> (Option
     )
 }
 
+/// True SM4/SM5 declaration opcodes ONLY (`88..=106 | 143..=162`), excluding
+/// `107` (`RESERVED0`) and executable SM5 UAV/raw/structured/atomic opcodes (`163..=170`).
 fn is_dcl_opcode(opcode: u32) -> bool {
-    (88..=107).contains(&opcode)
-        || (147..=156).contains(&opcode)
-        || (160..=170).contains(&opcode)
+    (88..=106).contains(&opcode) || (143..=162).contains(&opcode)
+}
+
+fn is_two_dest_opcode(opcode: u32) -> bool {
+    matches!(opcode, OP_IMUL | OP_SINCOS | OP_UDIV | OP_UMUL)
+}
+
+/// Reflect `[numthreads(X, Y, Z)]` (`dcl_thread_group`) from a compiled DXBC compute shader.
+/// Never panics on malformed, truncated, or non-CS DXBC input.
+pub fn reflect_cs_thread_group(dxbc: &[u8]) -> Option<[u32; 3]> {
+    let chunk = find_shader_chunk(dxbc)?;
+    if chunk.len() < 8 {
+        return None;
+    }
+    let ntoks = chunk.len() / 4;
+    let mut toks = Vec::with_capacity(ntoks);
+    for i in 0..ntoks {
+        toks.push(read_u32_le(chunk, i * 4)?);
+    }
+    if toks.len() < 2 {
+        return None;
+    }
+    let total_len = (toks[1] as usize).min(toks.len());
+    let mut pc = 2usize;
+    while pc < total_len {
+        let tok0 = toks[pc];
+        let opcode = tok0 & 0x7FF;
+        if opcode == OP_CUSTOMDATA {
+            if pc + 1 >= total_len {
+                break;
+            }
+            let inst_len = toks[pc + 1] as usize;
+            if inst_len < 2 || pc + inst_len > total_len {
+                break;
+            }
+            pc += inst_len;
+            continue;
+        }
+        let inst_len = ((tok0 >> 24) & 0x7F) as usize;
+        if inst_len == 0 || pc + inst_len > total_len {
+            break;
+        }
+        let end = pc + inst_len;
+        let mut pos = pc + 1;
+        let mut ext = (tok0 >> 31) & 1;
+        while ext != 0 && pos < end {
+            let et = toks[pos];
+            pos += 1;
+            ext = (et >> 31) & 1;
+        }
+        if opcode == OP_DCL_THREAD_GROUP && pos + 3 <= end {
+            let tg = [toks[pos], toks[pos + 1], toks[pos + 2]];
+            if tg[0] > 0 && tg[1] > 0 && tg[2] > 0 {
+                return Some(tg);
+            }
+        }
+        pc = end;
+    }
+    None
+}
+
+/// Returns `(cb_slot, min_vec4_count)` pairs for every constant buffer slot (`0..14`)
+/// declared or accessed by a pixel shader DXBC binary.
+#[allow(dead_code)]
+pub fn reflect_ps_cb_usage(dxbc: &[u8]) -> Vec<(u32, u32)> {
+    let refl = reflect_ps(dxbc);
+    refl.cb_max_vec4
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, &count)| (count > 0).then_some((slot as u32, count)))
+        .collect()
 }
 
 /// Reflect sampler bindings, texture slots/dimensions, and Azur Promilia character
@@ -360,18 +445,19 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
     let mut declares_cb = false;
     let mut declares_output = false;
     let mut o0_writes = 0u32;
-    let mut o0_only_imm_bw = true;
+    let mut o0_only_imm_zero = true;
 
     // Sampler clamp heuristics:
     // - MatCap: `sample_l` with dynamic `r*` LOD and non-`v*` coord
-    // - Toon Ramp: `mov_sat rX.xy, ...` immediately feeding `sample(..., rX, t#, s#)`
+    // - Toon Ramp: `mov_sat rX.xy, ...` feeding `sample(..., rX, t#, s#)` (persists across
+    //   intervening instructions until those lanes of `rX` are overwritten)
     // - Array / Cube: `sample*` referencing `array_tex_slots` / `cube_tex_slots`
     // Any sampler ever used with mesh `v*` coords is treated as WRAP (not clamp).
     let mut samp_used_with_v_coord: u16 = 0;
     let mut samp_matcap_dyn_lod: u16 = 0;
     let mut samp_ramp_sat_coord: u16 = 0;
     let mut samp_array_or_cube: u16 = 0;
-    let mut last_mov_sat_temp: Option<u32> = None;
+    let mut sat_temp_masks: HashMap<u32, u8> = HashMap::new();
 
     // `cb0` character lighting analyzers.
     let mut cb0_comp_reads: HashMap<usize, u8> = HashMap::new();
@@ -400,7 +486,6 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                 break;
             }
             pc += inst_len;
-            last_mov_sat_temp = None;
             continue;
         }
 
@@ -417,12 +502,18 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
             ext = (et >> 31) & 1;
         }
 
-        let prev_mov_sat_temp = last_mov_sat_temp;
-        last_mov_sat_temp = None;
-
         match opcode {
             OP_DCL_CONSTANT_BUFFER => {
                 declares_cb = true;
+                let (op, _) = parse_operand(&toks, pos, end, 0);
+                if let Some(op) = op {
+                    if let Some((slot, count)) = op.cb_slot_and_reg() {
+                        if (slot as usize) < 14 {
+                            let s = slot as usize;
+                            out.cb_max_vec4[s] = out.cb_max_vec4[s].max(count);
+                        }
+                    }
+                }
             }
             OP_DCL_OUTPUT => {
                 declares_output = true;
@@ -503,6 +594,32 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                         None => break,
                     }
                 }
+                if let Some(dst) = ops.first() {
+                    if dst.op_type == OPERAND_OUTPUT {
+                        o0_writes += 1;
+                        o0_only_imm_zero = false;
+                    }
+                }
+                for so in ops.iter().skip(1) {
+                    if so.op_type == OPERAND_CONSTANT_BUFFER {
+                        declares_cb = true;
+                        if let Some((slot, reg)) = so.cb_slot_and_reg() {
+                            if (slot as usize) < 14 {
+                                let s = slot as usize;
+                                out.cb_max_vec4[s] =
+                                    out.cb_max_vec4[s].max(reg.saturating_add(1));
+                            }
+                        } else if so.index_dim >= 1 && !so.indices[0].1 {
+                            if let Some(slot) = so.indices[0].0 {
+                                if (slot as usize) < 14 {
+                                    let min_reg = so.indices[1].0.unwrap_or(0).saturating_add(1);
+                                    let s = slot as usize;
+                                    out.cb_max_vec4[s] = out.cb_max_vec4[s].max(min_reg);
+                                }
+                            }
+                        }
+                    }
+                }
                 let coord_op = ops.get(1);
                 let mut t_slot: Option<u32> = None;
                 let mut s_slot: Option<u32> = None;
@@ -547,6 +664,11 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                 } else if let Some(s) = s_slot {
                     if s <= 15 {
                         let s_bit = 1u16 << s;
+                        if let Some(t) = t_slot {
+                            if t < 32 {
+                                out.tex_to_samplers[t as usize] |= s_bit;
+                            }
+                        }
                         if let Some(coord) = coord_op {
                             if coord.op_type == OPERAND_INPUT {
                                 samp_used_with_v_coord |= s_bit;
@@ -558,11 +680,14 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                                         }
                                     }
                                 }
-                                if opcode == OP_SAMPLE
-                                    && prev_mov_sat_temp.is_some()
-                                    && coord.first_imm_index() == prev_mov_sat_temp
-                                {
-                                    samp_ramp_sat_coord |= s_bit;
+                                if opcode == OP_SAMPLE {
+                                    if let Some(reg) = coord.first_imm_index() {
+                                        let cmask = coord.read_mask_for_lanes(0b0011);
+                                        let smask = sat_temp_masks.get(&reg).copied().unwrap_or(0);
+                                        if cmask != 0 && (smask & cmask) == cmask {
+                                            samp_ramp_sat_coord |= s_bit;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -573,9 +698,21 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                         }
                     }
                 }
+                // Clear overwritten destination lanes AFTER reading source coords
+                // (FXC commonly reuses `sample r0.xyzw, r0.xyxx, t#, s#`).
+                if let Some(dst) = ops.first() {
+                    if dst.op_type == OPERAND_TEMP {
+                        if let Some(reg) = dst.first_imm_index() {
+                            let wmask = dst.write_mask();
+                            if let Some(m) = sat_temp_masks.get_mut(&reg) {
+                                *m &= !wmask;
+                            }
+                        }
+                    }
+                }
             }
             _ if !is_dcl_opcode(opcode) => {
-                let mut ops = Vec::with_capacity(5);
+                let mut ops = Vec::with_capacity(6);
                 while pos < end {
                     let (op, next_pos) = parse_operand(&toks, pos, end, 0);
                     pos = next_pos;
@@ -584,49 +721,74 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                         None => break,
                     }
                 }
-                if opcode == OP_MOV && (tok0 & INSTRUCTION_SATURATE_BIT) != 0 && !ops.is_empty() {
-                    if ops[0].op_type == OPERAND_TEMP {
-                        last_mov_sat_temp = ops[0].first_imm_index();
-                    }
-                }
-                if ops.len() >= 2 {
-                    if ops[0].op_type == OPERAND_OUTPUT {
+                let dest_count = if is_two_dest_opcode(opcode) { 2 } else { 1 };
+                let num_dests = dest_count.min(ops.len());
+
+                for dst in &ops[..num_dests] {
+                    if dst.op_type == OPERAND_OUTPUT {
                         o0_writes += 1;
-                        let is_bw = opcode == OP_MOV
+                        let is_zero = dest_count == 1
+                            && opcode == OP_MOV
+                            && ops.len() >= 2
                             && ops[1].op_type == OPERAND_IMMEDIATE32
                             && ops[1].imm_len >= 4
-                            && (ops[1].imm[..4].iter().all(|&v| v == 0)
-                                || ops[1].imm[..4].iter().all(|&v| v == 0x3F800000));
-                        if !is_bw {
-                            o0_only_imm_bw = false;
+                            && ops[1].imm[..4].iter().all(|&v| (v & 0x7FFF_FFFF) == 0);
+                        if !is_zero {
+                            o0_only_imm_zero = false;
                         }
                     }
-                    let dst_mask = ops[0].write_mask();
+                }
+
+                if ops.len() > dest_count {
+                    let mut dst_mask = 0u8;
+                    for dst in &ops[..num_dests] {
+                        if dst.op_type != OPERAND_NULL {
+                            dst_mask |= dst.write_mask();
+                        }
+                    }
+                    if dst_mask == 0 {
+                        dst_mask = 0xF;
+                    }
                     let lane_mask = match opcode {
                         OP_DP2 => 0b0011,
                         OP_DP3 => 0b0111,
                         OP_DP4 => 0b1111,
                         _ => dst_mask,
                     };
+                    let srcs = &ops[dest_count..];
                     let mut cb0_srcs: Vec<(usize, usize, u8)> = Vec::new();
-                    for (si, so) in ops[1..].iter().enumerate() {
+                    for (si, so) in srcs.iter().enumerate() {
                         if so.op_type == OPERAND_CONSTANT_BUFFER {
                             declares_cb = true;
-                        }
-                        if let Some((slot, reg)) = so.cb_slot_and_reg() {
-                            if slot == 0 {
-                                let reg_u = reg as usize;
-                                let rmask = so.read_mask_for_lanes(lane_mask);
-                                *cb0_comp_reads.entry(reg_u).or_insert(0) |= rmask;
-                                cb0_srcs.push((si, reg_u, rmask));
+                            if let Some((slot, reg)) = so.cb_slot_and_reg() {
+                                if (slot as usize) < 14 {
+                                    let s = slot as usize;
+                                    out.cb_max_vec4[s] =
+                                        out.cb_max_vec4[s].max(reg.saturating_add(1));
+                                }
+                                if slot == 0 {
+                                    let reg_u = reg as usize;
+                                    let rmask = so.read_mask_for_lanes(lane_mask);
+                                    *cb0_comp_reads.entry(reg_u).or_insert(0) |= rmask;
+                                    cb0_srcs.push((si, reg_u, rmask));
+                                }
+                            } else if so.index_dim >= 1 && !so.indices[0].1 {
+                                if let Some(slot) = so.indices[0].0 {
+                                    if (slot as usize) < 14 {
+                                        let min_reg =
+                                            so.indices[1].0.unwrap_or(0).saturating_add(1);
+                                        let s = slot as usize;
+                                        out.cb_max_vec4[s] = out.cb_max_vec4[s].max(min_reg);
+                                    }
+                                }
                             }
                         }
                     }
                     if !cb0_srcs.is_empty() {
                         match opcode {
-                            OP_NE if ops.len() == 3 => {
+                            OP_NE if srcs.len() == 2 => {
                                 for &(si, reg, rmask) in &cb0_srcs {
-                                    let other = &ops[2 - si];
+                                    let other = &srcs[1 - si];
                                     if other.is_imm_zero() {
                                         if rmask == 0b0100 {
                                             ne_z_regs.insert(reg);
@@ -636,9 +798,9 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                                     }
                                 }
                             }
-                            OP_EQ if ops.len() == 3 => {
+                            OP_EQ if srcs.len() == 2 => {
                                 for &(si, reg, rmask) in &cb0_srcs {
-                                    let other = &ops[2 - si];
+                                    let other = &srcs[1 - si];
                                     if other.is_imm_zero() {
                                         if rmask == 0b1000 {
                                             eq_w_zero_regs.insert(reg);
@@ -655,7 +817,7 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                                     }
                                 }
                             }
-                            OP_DIV if ops.len() == 3 => {
+                            OP_DIV if srcs.len() == 2 => {
                                 for &(si, reg, rmask) in &cb0_srcs {
                                     if si == 1 && rmask == 0b0001 {
                                         div_x_regs.insert(reg);
@@ -676,7 +838,7 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                                     }
                                 }
                             }
-                            OP_MOVC if ops.len() == 4 => {
+                            OP_MOVC if srcs.len() == 3 => {
                                 let mut rt = None;
                                 let mut rf = None;
                                 for &(si, reg, rmask) in &cb0_srcs {
@@ -690,7 +852,7 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                                     movc_cb0_xyz.push((rt, rf));
                                 }
                             }
-                            OP_MIN if ops.len() == 3 && cb0_srcs.len() == 2 => {
+                            OP_MIN if srcs.len() == 2 && cb0_srcs.len() == 2 => {
                                 let (_, r0, m0) = cb0_srcs[0];
                                 let (_, r1, m1) = cb0_srcs[1];
                                 let single_comp = |m: u8| -> Option<usize> {
@@ -722,6 +884,23 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
                         }
                     }
                 }
+
+                // Update per-temp-register saturated lane masks AFTER reading sources.
+                for (di, dst) in ops[..num_dests].iter().enumerate() {
+                    if dst.op_type == OPERAND_TEMP {
+                        if let Some(reg) = dst.first_imm_index() {
+                            let wmask = dst.write_mask();
+                            if di == 0
+                                && opcode == OP_MOV
+                                && (tok0 & INSTRUCTION_SATURATE_BIT) != 0
+                            {
+                                *sat_temp_masks.entry(reg).or_insert(0) |= wmask;
+                            } else if let Some(m) = sat_temp_masks.get_mut(&reg) {
+                                *m &= !wmask;
+                            }
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -730,11 +909,12 @@ pub fn reflect_ps(dxbc: &[u8]) -> PsReflection {
     }
 
     // Clamp sampler helper mask: exclude comparison samplers and any sampler used with mesh UVs (`v*`).
+    out.v_coord_samplers = samp_used_with_v_coord;
     out.matcap_or_clamp_samplers = (samp_matcap_dyn_lod | samp_ramp_sat_coord | samp_array_or_cube)
         & !samp_used_with_v_coord
         & !out.cmp_samplers;
     out.is_color_mask_zero_ps =
-        !declares_output || (!declares_cb && o0_writes > 0 && o0_only_imm_bw);
+        !declares_output || (!declares_cb && o0_writes > 0 && o0_only_imm_zero);
 
     // Detect character light block base register (`2754` Body/Hair/Eye/Brow, `2756` Face, `2769` Sheer).
     // Requires ambient_tint reads `(base+2).w` & `(base+3).xy` plus one of:
@@ -831,6 +1011,124 @@ mod tests {
         assert_eq!(reflect_ps(&bad), PsReflection::default());
     }
 
+    fn make_dxbc_with_shex(ver: u32, body: &[u32]) -> Vec<u8> {
+        let mut shex = Vec::with_capacity(2 + body.len());
+        shex.push(ver);
+        shex.push((2 + body.len()) as u32);
+        shex.extend_from_slice(body);
+        let chunk_bytes = shex.len() * 4;
+        let mut out = Vec::with_capacity(36 + 8 + chunk_bytes);
+        out.extend_from_slice(b"DXBC");
+        out.extend_from_slice(&[0u8; 16]); // digest
+        out.extend_from_slice(&1u32.to_le_bytes()); // version
+        out.extend_from_slice(&((36 + 8 + chunk_bytes) as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // 1 chunk
+        out.extend_from_slice(&36u32.to_le_bytes()); // chunk 0 offset
+        out.extend_from_slice(b"SHEX");
+        out.extend_from_slice(&(chunk_bytes as u32).to_le_bytes());
+        for w in shex {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn dcl_opcode_classification_and_cs_thread_group() {
+        assert!(is_dcl_opcode(88));
+        assert!(is_dcl_opcode(106));
+        assert!(!is_dcl_opcode(107));
+        assert!(is_dcl_opcode(143));
+        assert!(is_dcl_opcode(155));
+        assert!(is_dcl_opcode(157));
+        assert!(is_dcl_opcode(159));
+        assert!(is_dcl_opcode(162));
+        for exec_op in 163..=170 {
+            assert!(!is_dcl_opcode(exec_op), "opcode {} is executable", exec_op);
+        }
+
+        // CS with dcl_thread_group 32, 4, 2
+        let cs = make_dxbc_with_shex(0x0005_0050, &[
+            (4 << 24) | OP_DCL_THREAD_GROUP, 32, 4, 2,
+            (1 << 24) | 62, // ret
+        ]);
+        assert_eq!(reflect_cs_thread_group(&cs), Some([32, 4, 2]));
+        assert_eq!(reflect_cs_thread_group(&[]), None);
+    }
+
+    #[test]
+    fn per_temp_sat_persists_across_intervening_instructions() {
+        // mov_sat r0.xy, v0.xyxx; mov r1.xy, l(1,1,1,1); sample r0.xyzw, r0.xyxx, t0, s2; ret
+        let mov_sat = [
+            (5 << 24) | INSTRUCTION_SATURATE_BIT | OP_MOV,
+            0x0010_0032, 0, // r0.xy
+            0x0010_1046, 0, // v0.xyxx
+        ];
+        let other = [
+            (8 << 24) | OP_MOV,
+            0x0010_0032, 1, // r1.xy
+            0x0000_4002, 0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000,
+        ];
+        let sample = [
+            (9 << 24) | OP_SAMPLE,
+            0x0010_00F2, 0, // r0.xyzw (reuses r0!)
+            0x0010_0046, 0, // r0.xyxx
+            0x0010_7E46, 0, // t0.xyzw
+            0x0010_6000, 2, // s2
+        ];
+        let mut body = Vec::new();
+        body.extend_from_slice(&mov_sat);
+        body.extend_from_slice(&other);
+        body.extend_from_slice(&sample);
+        body.push((1 << 24) | 62);
+        let dxbc = make_dxbc_with_shex(0x0000_0050, &body);
+        let r = reflect_ps(&dxbc);
+        assert_eq!(r.matcap_or_clamp_samplers, 1 << 2);
+        assert_eq!(r.tex_to_samplers[0], 1 << 2);
+        assert_eq!(r.tex_to_samplers[2], 0);
+        assert_eq!(r.v_coord_samplers, 0);
+    }
+
+    #[test]
+    fn two_dest_ops_and_cb_usage_and_color_mask_zero() {
+        // PS with dcl_constantbuffer cb0[3], cb3[10], imul null, r0.x, cb3[9].x, cb0[2].y
+        let body = [
+            (4 << 24) | OP_DCL_CONSTANT_BUFFER, 0x0020_8E46, 0, 3,
+            (4 << 24) | OP_DCL_CONSTANT_BUFFER, 0x0020_8E46, 3, 10,
+            (3 << 24) | OP_DCL_OUTPUT, 0x0010_20F2, 0,
+            (10 << 24) | OP_IMUL,
+            0x0000_D000,       // dest0 = null
+            0x0010_0012, 0,    // dest1 = r0.x
+            0x0020_800A, 3, 9, // src0 = cb3[9].x
+            0x0020_801A, 0, 2, // src1 = cb0[2].y
+            (1 << 24) | 62,
+        ];
+        let dxbc = make_dxbc_with_shex(0x0000_0050, &body);
+        let r = reflect_ps(&dxbc);
+        assert_eq!(r.cb_max_vec4[0], 3);
+        assert_eq!(r.cb_max_vec4[3], 10);
+        assert_eq!(reflect_ps_cb_usage(&dxbc), vec![(0, 3), (3, 10)]);
+        assert!(!r.is_color_mask_zero_ps);
+
+        // Constant white unlit PS (non-zero literal) must NOT be flagged color_mask_zero
+        let white_ps = make_dxbc_with_shex(0x0000_0040, &[
+            (3 << 24) | OP_DCL_OUTPUT, 0x0010_20F2, 0,
+            (8 << 24) | OP_MOV, 0x0010_20F2, 0, 0x0000_4002,
+            0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000,
+            (1 << 24) | 62,
+        ]);
+        assert!(!reflect_ps(&white_ps).is_color_mask_zero_ps);
+
+        // Zero-only depth/stencil PS and output-less PS ARE flagged color_mask_zero
+        let zero_ps = make_dxbc_with_shex(0x0000_0040, &[
+            (3 << 24) | OP_DCL_OUTPUT, 0x0010_20F2, 0,
+            (8 << 24) | OP_MOV, 0x0010_20F2, 0, 0x0000_4002, 0, 0, 0, 0,
+            (1 << 24) | 62,
+        ]);
+        assert!(reflect_ps(&zero_ps).is_color_mask_zero_ps);
+        let empty_ps = make_dxbc_with_shex(0x0000_0040, &[(1 << 24) | 62]);
+        assert!(reflect_ps(&empty_ps).is_color_mask_zero_ps);
+    }
+
     #[test]
     fn real_azur_promilia_shader_suite() {
         let dir = std::env::var_os("APMI_SHADER_DIR")
@@ -847,7 +1145,7 @@ mod tests {
             })
         };
 
-        // 1. Character Body shader (`88b0981bb2c2eacc-ps`)
+        // 1. Character Body (`88b0981bb2c2eacc-ps`)
         if let Some(r) = try_load("88b0981bb2c2eacc-ps.bin") {
             assert_eq!(r.cmp_samplers, 1 << 6);
             assert_eq!(r.max_sampler_slot, 7);
@@ -860,9 +1158,11 @@ mod tests {
             assert!(!r.uses_head_basis);
             assert_eq!(r.sun_dir_reg, Some(2699));
             assert_eq!(r.sun_color_reg, Some(2700));
+            assert!(!r.is_color_mask_zero_ps);
+            assert!(r.cb_max_vec4[0] >= 2762);
         }
 
-        // 2. Character Hair shader variant A (`643f5567b0e87f9b-ps`) — s0 cmp, s2 Toon Ramp, pitch cb0[2758].y
+        // 2. Character Hair (`643f5567b0e87f9b-ps`) — s0 cmp, s2 Toon Ramp, pitch cb0[2758].y
         if let Some(r) = try_load("643f5567b0e87f9b-ps.bin") {
             assert_eq!(r.cmp_samplers, 1 << 0);
             assert_eq!(r.max_sampler_slot, 4);
@@ -876,7 +1176,7 @@ mod tests {
             assert_eq!(r.sun_color_reg, Some(2700));
         }
 
-        // 3. Character Hair shader variant B (`012b02208b528a94-ps`) — CUSTOMDATA ICB + texture2darray t1 + s3 Toon Ramp
+        // 3. Hair variant B (`012b02208b528a94-ps`) — has CUSTOMDATA ICB + texture2darray t1 + s3 Toon Ramp
         if let Some(r) = try_load("012b02208b528a94-ps.bin") {
             assert_eq!(r.cmp_samplers, 1 << 0);
             assert_eq!(r.max_sampler_slot, 5);
@@ -889,7 +1189,7 @@ mod tests {
             assert!(!r.uses_head_basis);
         }
 
-        // 4. Character Face shaders (`6648d754d9c99dad-ps`, `6fc116608bc0e2a2-ps`)
+        // 4. Face shaders (`6648d754d9c99dad-ps`, `6fc116608bc0e2a2-ps`)
         for face in &["6648d754d9c99dad-ps.bin", "6fc116608bc0e2a2-ps.bin"] {
             if let Some(r) = try_load(face) {
                 assert_eq!(r.cmp_samplers, 1 << 0);
@@ -904,7 +1204,7 @@ mod tests {
             }
         }
 
-        // 5. Face-HairShadow shaders (`ba051bb5131d069b-ps`, `c77a09214fdc9d22-ps`) — sun +2, NO head basis!
+        // 5. Face-HairShadow (`ba051bb5131d069b-ps`, `c77a09214fdc9d22-ps`) — sun +2, NO head basis!
         for fhs in &["ba051bb5131d069b-ps.bin", "c77a09214fdc9d22-ps.bin"] {
             if let Some(r) = try_load(fhs) {
                 assert_eq!(r.cmp_samplers, 1 << 5);
@@ -919,7 +1219,7 @@ mod tests {
             }
         }
 
-        // 6. Sheer/Transparent Back/Front shaders (`368d62b826fa70f6-ps`, `d279733877532c29-ps`) — base 2769 + sheen
+        // 6. Sheer Back/Front (`368d62b826fa70f6-ps`, `d279733877532c29-ps`) — base 2769 + sheen
         for sheer in &["368d62b826fa70f6-ps.bin", "d279733877532c29-ps.bin"] {
             if let Some(r) = try_load(sheer) {
                 assert_eq!(r.cmp_samplers, 1 << 0);
@@ -937,7 +1237,7 @@ mod tests {
             }
         }
 
-        // 7. Cutout Body shader (`e9ebe605370ad586-ps`) — s7 cmp, s8/s9, t12 shadow, t13 array, t14
+        // 7. Cutout Body (`e9ebe605370ad586-ps`) — s7 cmp, s8/s9, t12 shadow, t13 array, t14
         if let Some(r) = try_load("e9ebe605370ad586-ps.bin") {
             assert_eq!(r.cmp_samplers, 1 << 7);
             assert_eq!(r.max_sampler_slot, 9);
@@ -952,7 +1252,6 @@ mod tests {
 
         // 8. Outlines & Eye
         if let Some(r) = try_load("fad415343029f388-ps.bin") {
-            // Body Outline
             assert_eq!(r.cmp_samplers, 1 << 4);
             assert_eq!(r.shadow_tex_slots, 1 << 5);
             assert_eq!(r.matcap_or_clamp_samplers, 1 << 3);
@@ -962,7 +1261,6 @@ mod tests {
         }
 
         if let Some(r) = try_load("7f822668ca1b1406-ps.bin") {
-            // Hair Outline
             assert_eq!(r.cmp_samplers, 1 << 0);
             assert_eq!(r.shadow_tex_slots, 1 << 0);
             assert_eq!(r.matcap_or_clamp_samplers, 1 << 2);
@@ -971,7 +1269,6 @@ mod tests {
         }
 
         if let Some(r) = try_load("c40805243a785e0b-ps.bin") {
-            // Eye
             assert_eq!(r.cmp_samplers, 0);
             assert_eq!(r.light_base, Some(2754));
             assert_eq!(r.pitch_clamp_reg, None);
@@ -981,31 +1278,34 @@ mod tests {
 
         // 9. Non-character false-positive guards
         if let Some(r) = try_load("f1ba45a0fa9c5966-ps.bin") {
-            // Sky shader
             assert_eq!(r.light_base, None);
             assert!(!r.has_body_sheen_slots);
             assert!(!r.uses_head_basis);
         }
 
         if let Some(r) = try_load("7f6fedbf7d413ef4-ps.bin") {
-            // Non-face shader touching cb0[2703..2704]
             assert_eq!(r.light_base, None);
             assert!(!r.uses_head_basis);
         }
 
-        for stencil_ps in &["9887d1a165def2c5-ps.bin", "d58870dfd6d912e5-ps.bin"] {
+        // 10. Depth/stencil ColorMask-0 PS vs constant-white unlit PS & regex PS variants
+        for stencil_ps in ["d58870dfd6d912e5-ps.bin", "db2546e497126574-ps.bin"] {
             if let Some(r) = try_load(stencil_ps) {
-                assert!(r.is_color_mask_zero_ps);
+                assert!(r.is_color_mask_zero_ps, "stencil PS {}", stencil_ps);
             }
         }
-        for regex_ps in &["b0913dfe2bf4e907-ps_regex.bin", "07c7684bfbb920a2-ps_regex.bin"] {
+        if let Some(r) = try_load("9887d1a165def2c5-ps.bin") {
+            // Writes non-zero literal (1,1,1,1) — not falsely muted as ColorMask 0.
+            assert!(!r.is_color_mask_zero_ps);
+        }
+        for regex_ps in ["b0913dfe2bf4e907-ps_regex.bin", "07c7684bfbb920a2-ps_regex.bin"] {
             if let Some(r) = try_load(regex_ps) {
-                assert_eq!(r.light_base, Some(2754));
-                assert!(r.has_body_sheen_slots);
+                assert_eq!(r.light_base, Some(2754), "regex PS {}", regex_ps);
+                assert!(r.has_body_sheen_slots, "regex PS {}", regex_ps);
             }
         }
 
-        // 10. Sweep all .bin files in shader dir — must never panic and respect invariants
+        // 11. Sweep all .bin / *_regex.bin files — must never panic and respect invariants
         for entry in std::fs::read_dir(&dir).expect("read_dir") {
             let path = entry.expect("entry").path();
             if path.extension().and_then(|e| e.to_str()) == Some("bin") {

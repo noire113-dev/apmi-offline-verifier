@@ -1,4 +1,4 @@
-# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.4)
+# AGENTS.md — Zero-Context AI Agent Operating Guide (`apmi-offline-verifier` v1.5)
 
 > **Purpose**: Everything an AI coding/modding agent with **zero prior context** needs to run static DX11 visual QA, apply any of the **25 built-in semantic pose presets**, build custom `RigSpec` files for **any** character/hair/skirt/ribbon, drive CC0 glTF 2.0 animations, run hierarchical CPU `SpringBone` + GPU custom physics CS sequences, and inspect results — **without reading the Rust source code**.
 
@@ -36,17 +36,19 @@ You do **NOT** need to search for or download external poses or animations to te
 3. **Built-In Composite Jump Sequence (`"type": "gltf_jump_sequence"`)**:
    - Uses `assets/motions/cc0_quaternius/apmi_cc0_core7.gltf` by default and automatically crossfades **`Idle_Loop → Jump_Start → Jump_Loop (+ parabolic world_y arc) → Jump_Land → Idle_Loop`**, feeding vertical jump acceleration to both CPU `SpringBone` and GPU `physics_cs`.
 4. **Built-In Procedural Motions (`"type": "procedural"`, zero files required)**:
-   - **`idle`**, **`jump`**, **`walk`**, **`turn360`**, **`jump_walk_turn`**, **`dynamic_jump`** (1.8 s full-body seamless in-place jump using full leg/arm/torso kinematics).
+   - **`idle`**, **`jump`**, **`walk`**, **`turn360`**, **`jump_walk_turn`**, **`dynamic_jump`** (1.8 s full-body seamless in-place jump using full leg/arm/torso kinematics), **`root_flip_90`** (90°/180° root-inversion stress motion). Supports `"lock_xz": true` to keep XZ locomotion at origin.
 
 ---
 
 ## 2. Build, Test & CLI Reference
 
-### v1.4 performance and output behavior
+### v1.5 stabilization, QA features, and output behavior
 
-- Build on Windows with MSVC and the FXC runtime. `compile_shaders.rs` compiles the built-in sources from `src/hlsl`. Custom input shaders still compile at runtime.
+- **v1.5 QA & schema flags**: `--dump-schema` prints the exact v1.5 JSON Schema and exits 0; `--strict-schema` turns unknown JSON fields into fatal errors; `--permute-draws` renders reversed opaque draw order (`<stem>_perm_rev.png`) + pixel diff (static/single-pose); `--lighting-sweep` renders `day`/`night`/`indoor` variants (`<stem>_light_{day,night,indoor}.png`, auto-rebinding `shadow_mode: "auto"` to lit per variant); `--mip-bias <FLOAT>` overrides implicit-LOD multi-mip sampler `MipLODBias` within D3D11 `[-16.0, 15.99]`; `--scene`/`--config <path>` explicitly supply a scene JSON path.
+- **v1.5 fidelity & engine hardening**: Unbinds RTVs before HDR readback; resets D3D11 state, honors explicit `dlss_auto_exposure: false` without double-exposure, matches `DLSS_FLAG_DEPTH_INVERTED` to scene depth convention, and auto-copies `R32G8X24_TYPELESS`→`R32_FLOAT` depth (`src/hlsl/depth_copy.hlsl`) for DLSS; evicts cached GPU resources above 256 MiB between scenes with `FileStamp` invalidation; preserves dump jitter in `AaMode::None` and guards VS/PS camera patching, refits, & jitter with `cb0_has_camera_layout` before patching; binds/clears trailing VS SRV slots per draw (`max_vs_srvs`); supports `vb2`/`vb3` auto-discovery & `.txt` offsets, canonical snake_case `DrawSpec.depth_func` (`greater_equal | greater | equal | always | less_equal | less`, auto-matching Reverse-Z vs Forward-Z D3D `[0,1]` camera projection and depth clear), `CameraSpec.ortho_height`, true premultiplied-alpha `SceneSpec.transparent_bg` (preserves original draw order, FP16 sentinel `[0,0,0,-1024]` + SRV/write-only-UAV `stamp_opaque_alpha.hlsl` + premul resolve/bloom-before-unpremul + zero background bleed; incompatible with `dlaa`/`dlss-*`), ACES RRT+ODT symmetric chroma (`y * (y - w)`), `ShadowMode::Lit` cubemap polarity matching `shadow_cmp`, `SceneSpec.clear_color_srgb`, `shadow_mode: "off"`, relative scene-parent-first path resolution, upfront single/multi-scene/`--batch` & write-time `ProtectedInputs` + NTFS hardlink/indirect-input (glTF `.bin`, auto `.bin` shaders, post CB/curves) overwrite guards, hardened `frame_pattern` validation (including Windows superscript `COM¹..³`/`LPT¹..³`), `pose_frame::fit_builtin` unified world-space/ortho/transition framing with `vb0_byte_offset` & clean `reset_physics_state` after target pre-sampling, `pose_15` floor grounding & proximal/distal half-corrective parenting, declarative `RigSpec.followers`, APMR dropout `root_repaired` hold & upfront sequence path-aliasing checks, explicit shared-dump `vb0_is_shared_dump` provenance, SpringBone in-place yaw teleport (`> 45°`) & post-cone capsule re-projection, IEEE-strict `skin4`/`skin8` NaN/Inf weight guards + surviving-weight position renormalization, finite/bounded `hips_curve` duration validation, and tiered 2-bone & 3-bone Mixamo/VRM/UE/Godot/Rigify glTF spine/bone aliases (plus percent-decoded external `.bin` URIs).
+- Build on Windows with MSVC and the FXC runtime. `compile_shaders.rs` compiles the built-in sources from `src/hlsl` (`resolve`, `ingame_post`, `sanitize_hdr`, `depth_copy`, `stamp_opaque_alpha`, `skin4`, `skin8`). Custom input shaders still compile at runtime.
 - `src/resolve.rs` performs GPU resolve and foreground statistics with a CPU fallback. `src/targets.rs` and `src/post.rs` reuse compatible resources. `src/assets.rs` scopes input reuse, and `src/output.rs` manages the readback queue, parallel lossless encoding and ordered writes.
-- Existing JSON needs no migration. A single sequence already pipelines its frames. Use `--batch` only for independent jobs whose inputs stay fixed. Give each job unique outputs. Start separate processes if files change or one job generates the next job's input.
+- Existing JSON needs no migration. A single sequence already pipelines its frames. Use `--batch` only for independent jobs whose inputs stay fixed (`--batch` pre-flight validates inputs and rejects Windows case-insensitive output collisions across base PNGs, `_perm_rev.png`, `_light_{day,night,indoor}.png`, sequence dirs, CSV, and APMR paths up-front). Give each job unique outputs. Start separate processes if files change or one job generates the next job's input.
 - Keep the queue owned by the batch through submission. Drain submitted work on errors and preserve the original failure. A successful write must precede `RENDERED` and `POSE DONE`. Drain before `SEQUENCE DONE`. The regression command is `cargo test --release --locked --test pending_output -- --test-threads=1`. Keep the read-only JSON fixtures in `tests/fixtures/덤프`.
 - For profiling, inspect stderr for the resolve path and stage timings. Compare decoded pixels and CSV/APMR contents. Independent GPU runs may differ slightly. The default PNG settings favor speed and may increase file size.
 
@@ -84,15 +86,21 @@ cargo build --release
 
 | CLI Flag | Values | Default / Purpose |
 | --- | --- | --- |
+| `--scene`, `--config` | `<path>` | Explicit alias for passing a scene JSON path |
 | `--aa` | `none \| ssaa2x \| ssaa4x \| taa \| dlaa \| dlss-quality \| dlss-balanced \| dlss-perf \| dlss-ultra-perf` | `ssaa4x` for pixel-accurate QA; `ssaa2x` for fast sequences; `dlaa` (`Preset K`) for DLSS 4 preview |
-| `--batch` | *(flag)* | Reuse fixed inputs across independent scenes |
+| `--batch` | *(flag)* | Reuse fixed inputs across independent scenes (with up-front pre-flight check) |
 | `--profile` | *(flag)* | Print stage timings and resolve path to stderr |
 | `--compact-png` | *(flag)* | Use the previous lossless PNG compression settings |
 | `--cpu-resolve` | *(flag)* | Use the CPU reference path for AA resolve |
 | `--bloom` | `auto \| off \| FLOAT` | `auto` (`1.0x`) |
+| `--mip-bias` | `FLOAT` (`-16.0..=15.99`) | Explicit `MipLODBias` override (D3D11 range) for wrap & clamp samplers |
+| `--permute-draws` | *(flag)* | Also render reversed opaque draw-order `<stem>_perm_rev.png` + pixel diff |
+| `--lighting-sweep` | *(flag)* | Also render `day`, `night`, and `indoor` variants (`<stem>_light_{day,night,indoor}.png`) |
+| `--dump-schema` | *(flag)* | Print full v1.5 `scene.json` JSON Schema to stdout and exit 0 |
+| `--strict-schema` | *(flag)* | Treat unknown JSON fields as fatal errors instead of warnings |
 | `--shader-dir` | `<dir>` | `<exe_dir>\shaders` or `.\shaders` (user-extracted `*-vs.bin`/`*-ps.bin`) |
 | `--shader-cache-dir` | `<dir>` | Optional fallback `ShaderCache` for `*_regex.bin` |
-| `--dlss-dir` | `<dir>` | Folder containing user's local `nvngx_dlss.dll` |
+| `--dlss-dir` | `<dir>` | `<exe_dir>` or `APMI_DLSS_DIR` containing user's local `nvngx_dlss.dll` |
 | `--dlss-preset` | `K \| J \| L \| M \| default` | `K` (DLSS 4 Transformer) |
 | `--native-mode` | `rigid \| solver \| recorded` | Overrides `native_mode` on all `RigSpec.chains` |
 | `--phys-strength` | `FLOAT` (`0.0`+) | Overrides `physics_cs.phys_strength` |
@@ -115,7 +123,7 @@ cargo build --release
 - **Semantic Pose Solver (`src/pose.rs`) & glTF 2.0 Retargeter (`src/gltf_motion.rs`)**:
   - Both drive the same 22-slot humanoid joint naming convention and **never overwrite** spring-chain bones listed in `RigSpec.chains` (leaving them free for `SpringBoneSolver`).
   - **Twist helpers (`*twist*`)**: Automatically receive 100% of parent limb swing + 50% axial twist via swing-twist decomposition (`halve_axial_twist`).
-  - **Corrective / half-angle joint helpers (`*corrective*` / `*half*`)**: In `PoseSolver`, child bones whose names contain `corrective` or `half` (case-insensitive) automatically blend **50% SLERP** between their parent and the adjoining child limb (e.g. knee/elbow/hip/shoulder crease helpers) so deep bends deform smoothly without stepping.
+  - **Corrective / half-angle joint helpers (`*corrective*` / `*half*`)**: In `PoseSolver`, joints whose names contain `corrective` or `half` (case-insensitive) automatically blend **50% SLERP** between their proximal and distal adjoining limbs (supporting both proximal-parented helpers like `Knee_L_Corrective` under `Thigh_L` and distal-parented helpers under `Shin_L`) so deep bends deform smoothly without stepping.
   - **Auto-grounding**: `PoseSolver` shifts the posed skeleton vertically so the lowest contact joint (`ground.contacts`) sits at `Y = 0 + ground.y_offset_m`.
   - **glTF 2.0**: Bundled CC0 1.0 asset [`assets/motions/cc0_quaternius/apmi_cc0_core7.gltf`](assets/motions/cc0_quaternius/apmi_cc0_core7.gltf) (`380 KB`) applies full `Rig → root(-90° X) → DEF-hips` FK, Mirror-X conjugation (`+X left → -X left`), and A-pose ↔ T-pose arm bind offset (`a_pose_deg`, default `35.0°`).
 
@@ -127,14 +135,15 @@ cargo build --release
 | Field | Type / Default | Notes |
 | --- | --- | --- |
 | `width` / `height` | `u32` (`1024` / `1024`) | Output PNG size |
-| `clear_color` | `[f32; 4]` | RGBA background (masked out of bloom) |
+| `clear_color` / `clear_color_srgb` | `[f32; 4]` / `[u8; 3]?` | Linear RGBA background (masked out of bloom), or sRGB `0..255` RGB converted to linear |
+| `transparent_bg` | `bool` (`false`) | When `true`, renders into a transparent premultiplied-alpha HDR pipeline (original draw order preserved, FP16 sentinel + SRV/UAV-copy `stamp_opaque_alpha`, premul resolve/bloom, pre-tonemap un-premultiply) and outputs straight-alpha PNG with zero clear-color bleed. Incompatible with `dlaa`/`dlss-*` (use `ssaa2x`, `ssaa4x`, `taa`, or `none`) |
 | `tonemap` | `"ingame"` *(default)* | Also `"ingame_legacy"`, `"srgb"`, `"reinhard"`, `"aces"` |
 | `exposure` / `bloom` | `1.0` / `"auto"` | `"bloom"` accepts `"auto"`, `"off"`, or float |
-| `shadow_mode` / `shadow_cmp` | `"lit"` or `"auto"` / `"le"` | `"auto"` switches to `"lit"` whenever `pose`, `sequence`, `skin_weights`, mesh edits, or lighting rotations are active |
+| `shadow_mode` / `shadow_cmp` | `"lit"` / `"off"` / `"dump"` / `"auto"` / `"le"` | `"auto"` switches to `"lit"` whenever `pose`, `sequence`, `skin_weights`, mesh edits, or lighting rotations are active; `"off"` disables dump shadow maps |
 | `aa` | `"ssaa4x"` / `"ssaa2x"` / `"dlaa"` | See CLI `--aa` |
-| `camera` | `{ target_local, yaw_deg, pitch_deg, distance, fov_deg, roll_deg? }` | Orbit camera in character local space |
-| `lighting` | `{ preset?, follow_camera?, ambient_fill?, sheen_intensity?, sheen_power?, ... }` | `preset`: `"dump"\|"day"\|"night"\|"menu"\|"dorm"\|"indoor"\|"party"`. Set `follow_camera: true` for 360° orbit |
-| `draws` | `DrawSpec[]` | Include paired outline draws (`"cull": "front"`) sharing the same `skin_group` |
+| `camera` | `{ target_local, yaw_deg, pitch_deg, distance, fov_deg, roll_deg?, ortho_height? }` | Orbit camera in character local space; set `ortho_height > 0` for true orthographic projection (meters) |
+| `lighting` | `{ preset?, follow_camera?, ambient_fill?, sheen_intensity?, sheen_power?, ... }` | `preset`: `"dump"\|"day"\|"night"\|"menu"\|"dorm"\|"indoor"\|"party"`. Set `follow_camera: true` for 360° orbit (also rotates Face SDF head basis) |
+| `draws` | `DrawSpec[]` *(default `[]`)* | Include paired outline draws (`"cull": "front"`) sharing the same `skin_group`; supports `vb2`/`vb3` paths/strides, `depth_func` (`"greater_equal"\|"greater"\|"equal"\|"always"\|"less_equal"\|"less"`), and null-tolerant `tex_overrides`/`cb2_float4_overrides`. Empty/omitted `draws` is valid for calibration probes |
 | `pose` | `PoseSceneSpec?` | Include for single-frame static posed render (see 4.3a & [`examples/pose.example.json`](examples/pose.example.json)) |
 | `sequence` | `SequenceSpec?` | Include for multi-frame physics/motion (mutually exclusive with static `pose` — `sequence` takes precedence) |
 | `output_png` | `string` | Required in static & single-pose modes; ignored in sequence mode (uses `sequence.output_dir`) |
@@ -211,13 +220,15 @@ See [`examples/pose.example.json`](examples/pose.example.json) for a full copy-p
   },
   "apply_root_to_cb1": true,
   "camera_follow_root_y": false,
+  "use_pose_camera": false,
   "output_dir": "output/seq",
   "frame_pattern": "frame_{:04}.png",
   "frame_step": 6,
   "max_render_frames": null,
   "metrics_csv": "output/metrics.csv",
   "export_palettes_apmr": null,
-  "compare_recorded_path": null
+  "compare_recorded_path": null,
+  "compare_part_id": null
 }
 ```
 - `rig` accepts three untagged forms:
@@ -272,9 +283,9 @@ See [`examples/pose.example.json`](examples/pose.example.json) for a full copy-p
    *When `filter_part_id` and/or `filter_bone_count` are set, the loader automatically extracts the longest contiguous matching run from a multi-character ring buffer.*
 4. **`procedural`**:
    ```json
-   { "type": "procedural", "preset": "dynamic_jump", "fps": 60.0, "duration_sec": 1.8 }
+   { "type": "procedural", "preset": "dynamic_jump", "fps": 60.0, "duration_sec": 1.8, "lock_xz": false }
    ```
-   `preset` values: `"idle" | "jump" | "walk" | "turn360" | "jump_walk_turn" | "dynamic_jump"`.
+   `preset` values: `"idle" | "jump" | "walk" | "turn360" | "jump_walk_turn" | "dynamic_jump" | "root_flip_90"`. Set `"lock_xz": true` to lock XZ root translation at origin.
 5. **`key_pose`**:
    ```json
    {
@@ -328,6 +339,7 @@ See [`examples/rig.example.json`](examples/rig.example.json) for a full copy-pas
   - `omega_rad` (angular stiffness rad/s, e.g. `22.5` for chest, `10..16` for soft hair/skirt), `zeta` (damping ratio, e.g. `0.37` for chest, `0.20..0.35` for hair), `gravity_power` (`0.12` chest / `0.25..0.60` hair), `angle_limit_deg` (`28.0` chest / `45..70` hair), `root_inertia` (`0.85`), `omega_tip_scale` / `zeta_tip_scale` / `angle_limit_tip_scale` (linear root→tip scaling for multi-bone chains).
   - `native_mode`: `"solver"` (CPU Verlet), `"rigid"` (locked to parent), or `"recorded"` (pass-through from input motion palette).
 - **Colliders (`colliders[]`)**: Capsules `{ name, group, bone, p0_rest, p1_rest, radius }`. Make sure every spring chain's `rest_tail` starts **outside** `collider.radius + chain.radius` (otherwise the collider pushes the rest pose immediately on frame 0).
+- **Declarative follower ranges (`followers[]`, optional)**: `{ first_bone, last_bone, leader_bone }` entries assign inclusive canonical bone index ranges (`first_bone..=last_bone`) without a `JointSpec` (e.g. fingers, hair roots, limb helpers) to ride `leader_bone` instead of falling back to the pelvis. Validated by `RigSpec::validate()`.
 
 ---
 

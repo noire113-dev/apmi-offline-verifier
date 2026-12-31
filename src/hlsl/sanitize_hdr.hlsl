@@ -21,6 +21,6 @@ void main(uint3 tid : SV_DispatchThreadID) {
     v.x = sanitize_chan(v.x, 65504.0f, 0.0f);
     v.y = sanitize_chan(v.y, 65504.0f, 0.0f);
     v.z = sanitize_chan(v.z, 65504.0f, 0.0f);
-    v.w = sanitize_chan(v.w, 1.0f, 1.0f);
+    v.w = sanitize_chan(v.w, 1.0f, 0.0f);
     hdrTex[tid.xy] = v;
 }

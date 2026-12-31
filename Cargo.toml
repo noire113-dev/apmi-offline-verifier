@@ -1,6 +1,6 @@
 [package]
 name = "apmi-offline-verifier"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 build = "compile_shaders.rs"
 description = "Headless DirectX 11 offline shader replay, 25 rig-agnostic semantic pose presets, SpringBone physics solver, glTF 2.0 motion retargeter & visual verification tool for Unity DX11 / APMI FrameAnalysis dumps, with DXBC SHEX reflection, SSAA/TAA, and native NVIDIA DLSS 4 / DLAA."

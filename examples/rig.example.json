@@ -41,8 +41,8 @@
     { "id": 29, "name": "Foot_R",           "parent": 27,   "rest_pivot": [ 0.060, 0.100,  0.000], "rest_tail": [ 0.060, 0.050,  0.100] },
     { "id": 30, "name": "Toes_R",           "parent": 29,   "rest_pivot": [ 0.060, 0.050,  0.100] },
 
-    { "id": 31, "name": "ChestSpring_L",    "parent": 4,    "rest_pivot": [-0.035, 1.260,  0.020], "rest_tail": [-0.075, 1.270,  0.110] },
-    { "id": 32, "name": "ChestSpring_R",    "parent": 4,    "rest_pivot": [ 0.035, 1.260,  0.020], "rest_tail": [ 0.075, 1.270,  0.110] },
+    { "id": 31, "name": "ChestSpring_L",    "parent": 4,    "rest_pivot": [-0.040, 1.240,  0.025], "rest_tail": [-0.080, 1.250,  0.100] },
+    { "id": 32, "name": "ChestSpring_R",    "parent": 4,    "rest_pivot": [ 0.040, 1.240,  0.025], "rest_tail": [ 0.080, 1.250,  0.100] },
 
     { "id": 33, "name": "HairBack_1",       "parent": 6,    "rest_pivot": [ 0.000, 1.480, -0.110], "rest_tail": [ 0.000, 1.320, -0.150] },
     { "id": 34, "name": "HairBack_2",       "parent": 33,   "rest_pivot": [ 0.000, 1.320, -0.150], "rest_tail": [ 0.000, 1.150, -0.170] }

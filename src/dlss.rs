@@ -8,8 +8,19 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{FreeLibrary, ERROR_MORE_DATA, ERROR_SUCCESS, HMODULE};
+use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Resource, ID3D11Texture2D,
+    ID3D11Buffer, ID3D11ComputeShader, ID3D11Device, ID3D11DeviceContext, ID3D11Resource,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_UNORDERED_ACCESS, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEXTURE2D_DESC,
+    D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+    D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT,
+    DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_WITH_ALTERED_SEARCH_PATH,
@@ -43,6 +54,85 @@ const DLSS_FLAG_IS_HDR: i32 = 1 << 0;
 const DLSS_FLAG_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_FLAG_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_FLAG_AUTO_EXPOSURE: i32 = 1 << 6;
+
+/// Builds `DLSS.Feature.Create.Flags` from `auto_exposure` and depth convention (`depth_inverted`).
+/// Sets `DLSS_FLAG_DEPTH_INVERTED` only for Reverse-Z (`depth_inverted == true`), leaving it clear
+/// for Forward-Z (`depth_inverted == false`).
+pub fn build_dlss_create_flags(auto_exposure: bool, depth_inverted: bool) -> i32 {
+    let mut flags = DLSS_FLAG_IS_HDR | DLSS_FLAG_MV_LOW_RES;
+    if depth_inverted {
+        flags |= DLSS_FLAG_DEPTH_INVERTED;
+    }
+    if auto_exposure {
+        flags |= DLSS_FLAG_AUTO_EXPOSURE;
+    }
+    flags
+}
+
+/// Returns whether DLSS should enable `DLSS_FLAG_AUTO_EXPOSURE`.
+/// Explicit `Some(true)` / `Some(false)` from CLI/JSON is always honored verbatim (never
+/// overridden by `exposure_scale`). When `None` (unspecified), auto-exposure is enabled for
+/// positive finite non-unit `exposure_scale` values.
+pub fn effective_auto_exposure(auto_exposure: Option<bool>, exposure_scale: f32) -> bool {
+    match auto_exposure {
+        Some(explicit) => explicit,
+        None => {
+            exposure_scale.is_finite()
+                && exposure_scale > 0.0
+                && (exposure_scale - 1.0).abs() > 1e-4
+        }
+    }
+}
+
+/// Sanitizes `(DLSS.Pre.Exposure, DLSS.Exposure.Scale)` per NGX contract:
+/// `DLSS.Exposure.Scale` is only meaningful alongside an explicit `ExposureTexture`, so when
+/// no exposure texture is bound it stays `1.0` to avoid double-applying downstream `post.rs` exposure.
+pub fn effective_eval_exposure(
+    pre_exposure: f32,
+    exposure_scale: f32,
+    has_exposure_texture: bool,
+) -> (f32, f32) {
+    let pre_exp = if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    };
+    let exp_scale = if has_exposure_texture && exposure_scale.is_finite() && exposure_scale > 0.0 {
+        exposure_scale
+    } else {
+        1.0
+    };
+    (pre_exp, exp_scale)
+}
+
+/// Clears D3D11 immediate-context slots that NVIDIA NGX `EvaluateFeature` may mutate
+/// without restoring: OM RTVs, GS/HS/DS/CS shaders, VS/PS CBs 7..13, CS CBs 0..13,
+/// VS samplers 1..15, CS samplers 0..15, VS/PS/CS SRVs, and CS UAVs u0..u7.
+pub fn reset_d3d11_state_after_evaluate(ctx: &ID3D11DeviceContext) {
+    let empty_cbs7: [Option<ID3D11Buffer>; 7] = std::array::from_fn(|_| None);
+    let empty_cbs14: [Option<ID3D11Buffer>; 14] = std::array::from_fn(|_| None);
+    let empty_samps15: [Option<ID3D11SamplerState>; 15] = std::array::from_fn(|_| None);
+    let empty_samps16: [Option<ID3D11SamplerState>; 16] = std::array::from_fn(|_| None);
+    let empty_srvs16: [Option<ID3D11ShaderResourceView>; 16] = std::array::from_fn(|_| None);
+    let empty_srvs32: [Option<ID3D11ShaderResourceView>; 32] = std::array::from_fn(|_| None);
+    let empty_uavs8: [Option<ID3D11UnorderedAccessView>; 8] = std::array::from_fn(|_| None);
+    unsafe {
+        ctx.OMSetRenderTargets(None, None);
+        ctx.GSSetShader(None, None);
+        ctx.HSSetShader(None, None);
+        ctx.DSSetShader(None, None);
+        ctx.CSSetShader(None, None);
+        ctx.CSSetUnorderedAccessViews(0, 8, Some(empty_uavs8.as_ptr()), None);
+        ctx.CSSetShaderResources(0, Some(&empty_srvs32));
+        ctx.CSSetConstantBuffers(0, Some(&empty_cbs14));
+        ctx.CSSetSamplers(0, Some(&empty_samps16));
+        ctx.VSSetConstantBuffers(7, Some(&empty_cbs7));
+        ctx.PSSetConstantBuffers(7, Some(&empty_cbs7));
+        ctx.VSSetSamplers(1, Some(&empty_samps15));
+        ctx.VSSetShaderResources(0, Some(&empty_srvs16));
+        ctx.PSSetShaderResources(0, Some(&empty_srvs32));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DlssQuality {
@@ -665,6 +755,7 @@ struct FeatureKey {
     quality: DlssQuality,
     preset: DlssPreset,
     auto_exposure: bool,
+    depth_inverted: bool,
 }
 
 pub struct NgxDlssContext {
@@ -684,6 +775,8 @@ pub struct NgxDlssContext {
     eval_params: *mut NgxParameter,
     feature_handle: *mut NgxHandle,
     feature_key: Option<FeatureKey>,
+    depth_copy_cs: Option<ID3D11ComputeShader>,
+    depth_r32_cache: Option<(u32, u32, ID3D11Texture2D, ID3D11UnorderedAccessView)>,
 }
 
 impl NgxDlssContext {
@@ -844,6 +937,8 @@ impl NgxDlssContext {
                 eval_params,
                 feature_handle: std::ptr::null_mut(),
                 feature_key: None,
+                depth_copy_cs: None,
+                depth_r32_cache: None,
             })
         }
     }
@@ -888,6 +983,38 @@ impl NgxDlssContext {
         fallback_render_size(out_w, out_h, quality)
     }
 
+    /// Ensures a DLSS feature exists, honoring explicit `auto_exposure` overrides (`Some(true)` /
+    /// `Some(false)`) and auto-enabling `DLSS_FLAG_AUTO_EXPOSURE` only when `None` with non-unit
+    /// `exposure_scale`, and matching the scene depth convention via `depth_inverted`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_feature_with_exposure(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        in_w: u32,
+        in_h: u32,
+        out_w: u32,
+        out_h: u32,
+        quality: DlssQuality,
+        preset: DlssPreset,
+        auto_exposure: Option<bool>,
+        exposure_scale: f32,
+        depth_inverted: bool,
+    ) -> Result<()> {
+        let use_auto = effective_auto_exposure(auto_exposure, exposure_scale);
+        self.ensure_feature(
+            ctx,
+            in_w,
+            in_h,
+            out_w,
+            out_h,
+            quality,
+            preset,
+            use_auto,
+            depth_inverted,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn ensure_feature(
         &mut self,
         ctx: &ID3D11DeviceContext,
@@ -898,6 +1025,7 @@ impl NgxDlssContext {
         quality: DlssQuality,
         preset: DlssPreset,
         auto_exposure: bool,
+        depth_inverted: bool,
     ) -> Result<()> {
         let key = FeatureKey {
             in_w,
@@ -907,6 +1035,7 @@ impl NgxDlssContext {
             quality,
             preset,
             auto_exposure,
+            depth_inverted,
         };
         if self.feature_key == Some(key) && !self.feature_handle.is_null() {
             return Ok(());
@@ -919,10 +1048,7 @@ impl NgxDlssContext {
                 self.feature_key = None;
             }
 
-            let mut flags = DLSS_FLAG_IS_HDR | DLSS_FLAG_MV_LOW_RES | DLSS_FLAG_DEPTH_INVERTED;
-            if auto_exposure {
-                flags |= DLSS_FLAG_AUTO_EXPOSURE;
-            }
+            let flags = build_dlss_create_flags(auto_exposure, depth_inverted);
 
             // Reset creation parameter block before every CreateFeature so stale preset hints
             // or previous-scene settings never leak across quality/resolution/preset switches.
@@ -986,6 +1112,122 @@ impl NgxDlssContext {
         }
     }
 
+    /// Guards against `DXGI_FORMAT_R32G8X24_TYPELESS` / `D32_FLOAT_S8X24_UINT` stencil-bearing
+    /// depth targets that NGX DLSS builds reject with `FAIL_UnsupportedInputFormat` (`0xBAD00008`).
+    /// For `R32G8X24_TYPELESS` (created with `BIND_SHADER_RESOURCE`), extracts the 32-bit float
+    /// depth plane into a cached `R32_FLOAT` texture via `depth_copy.cso`.
+    fn prepare_dlss_depth(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        depth_in: &ID3D11Texture2D,
+    ) -> Result<ID3D11Texture2D> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            depth_in.GetDesc(&mut desc);
+            if desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT {
+                bail!(
+                    "DLSS depth texture has non-typeless D32_FLOAT_S8X24_UINT format (causes NGX 0xBAD00008 and cannot create R32_FLOAT_X8X24_TYPELESS SRV); use R32G8X24_TYPELESS with BIND_SHADER_RESOURCE or R32_TYPELESS"
+                );
+            }
+            if desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS {
+                if (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32)) == 0 {
+                    bail!(
+                        "DLSS depth texture is R32G8X24_TYPELESS without BIND_SHADER_RESOURCE (cannot extract R32_FLOAT plane to avoid NGX 0xBAD00008)"
+                    );
+                }
+                if self.depth_copy_cs.is_none() {
+                    let mut cs = None;
+                    self.device.CreateComputeShader(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/depth_copy.cso")),
+                        None,
+                        Some(&mut cs),
+                    )?;
+                    self.depth_copy_cs = cs;
+                }
+                let need_alloc = !matches!(
+                    self.depth_r32_cache,
+                    Some((w, h, _, _)) if w == desc.Width && h == desc.Height
+                );
+                if need_alloc {
+                    self.depth_r32_cache = None;
+                    let r32_desc = D3D11_TEXTURE2D_DESC {
+                        Width: desc.Width,
+                        Height: desc.Height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_UNORDERED_ACCESS.0)
+                            as u32,
+                        ..Default::default()
+                    };
+                    let mut tex = None;
+                    self.device
+                        .CreateTexture2D(&r32_desc, None, Some(&mut tex))?;
+                    let tex = tex.unwrap();
+                    let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_FLOAT,
+                        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+                        },
+                    };
+                    let mut uav = None;
+                    self.device
+                        .CreateUnorderedAccessView(&tex, Some(&uav_desc), Some(&mut uav))?;
+                    self.depth_r32_cache = Some((desc.Width, desc.Height, tex, uav.unwrap()));
+                }
+
+                let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                };
+                let mut src_srv = None;
+                self.device
+                    .CreateShaderResourceView(depth_in, Some(&srv_desc), Some(&mut src_srv))
+                    .context("CreateShaderResourceView R32_FLOAT_X8X24_TYPELESS for DLSS depth")?;
+                let cs = self.depth_copy_cs.as_ref().unwrap();
+                let (_, _, ref dst_tex, ref dst_uav) = *self.depth_r32_cache.as_ref().unwrap();
+
+                ctx.OMSetRenderTargets(None, None);
+                ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                ctx.CSSetShader(cs, None);
+                ctx.CSSetShaderResources(0, Some(&[src_srv]));
+                ctx.CSSetUnorderedAccessViews(0, 1, Some(&Some(dst_uav.clone())), None);
+                ctx.Dispatch(desc.Width.div_ceil(8), desc.Height.div_ceil(8), 1);
+                ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+                ctx.CSSetShaderResources(0, Some(&[None]));
+                ctx.CSSetShader(None, None);
+                return Ok(dst_tex.clone());
+            }
+            if !matches!(
+                desc.Format,
+                DXGI_FORMAT_R32_TYPELESS
+                    | DXGI_FORMAT_R32_FLOAT
+                    | DXGI_FORMAT_D32_FLOAT
+                    | DXGI_FORMAT_R24G8_TYPELESS
+                    | DXGI_FORMAT_D24_UNORM_S8_UINT
+            ) {
+                eprintln!(
+                    "[DLSS] WARNING: unexpected Depth format {:?}; NGX may reject with 0xBAD00008",
+                    desc.Format
+                );
+            }
+            Ok(depth_in.clone())
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn evaluate(
         &mut self,
         ctx: &ID3D11DeviceContext,
@@ -999,12 +1241,48 @@ impl NgxDlssContext {
         jitter_y: f32,
         reset: bool,
     ) -> Result<()> {
+        self.evaluate_with_exposure(
+            ctx,
+            color_in,
+            depth_in,
+            mv_in,
+            color_out,
+            render_w,
+            render_h,
+            jitter_x,
+            jitter_y,
+            reset,
+            1.0,
+            1.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_with_exposure(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        color_in: &ID3D11Texture2D,
+        depth_in: &ID3D11Texture2D,
+        mv_in: &ID3D11Texture2D,
+        color_out: &ID3D11Texture2D,
+        render_w: u32,
+        render_h: u32,
+        jitter_x: f32,
+        jitter_y: f32,
+        reset: bool,
+        pre_exposure: f32,
+        exposure_scale: f32,
+    ) -> Result<()> {
         if self.feature_handle.is_null() {
             bail!("DLSS feature not created");
         }
+        let dlss_depth = self.prepare_dlss_depth(ctx, depth_in)?;
+        // No `DLSS.Exposure.Texture` is bound in offline verification; keep `DLSS.Exposure.Scale`
+        // at `1.0` so downstream `post.rs` / `tonemap_rows` owns `scene.exposure` without double-scaling.
+        let (pre_exp, exp_scale) = effective_eval_exposure(pre_exposure, exposure_scale, false);
         unsafe {
             let r_color: ID3D11Resource = color_in.cast()?;
-            let r_depth: ID3D11Resource = depth_in.cast()?;
+            let r_depth: ID3D11Resource = dlss_depth.cast()?;
             let r_mv: ID3D11Resource = mv_in.cast()?;
             let r_out: ID3D11Resource = color_out.cast()?;
 
@@ -1034,8 +1312,8 @@ impl NgxDlssContext {
             NgxParameter::set_ui(p, "DLSS.Output.Subrect.Base.Y", 0);
             NgxParameter::set_ui(p, "DLSS.Render.Subrect.Dimensions.Width", render_w);
             NgxParameter::set_ui(p, "DLSS.Render.Subrect.Dimensions.Height", render_h);
-            NgxParameter::set_f(p, "DLSS.Pre.Exposure", 1.0);
-            NgxParameter::set_f(p, "DLSS.Exposure.Scale", 1.0);
+            NgxParameter::set_f(p, "DLSS.Pre.Exposure", pre_exp);
+            NgxParameter::set_f(p, "DLSS.Exposure.Scale", exp_scale);
             NgxParameter::set_f(p, "FrameTimeDeltaInMsec", 16.6667);
 
             let res = (self.fn_eval_feature)(
@@ -1044,8 +1322,26 @@ impl NgxDlssContext {
                 p,
                 std::ptr::null(),
             );
+            // Always sanitize D3D11 immediate-context state clobbered by NGX EvaluateFeature
+            // before returning to downstream render passes or compute resolve.
+            reset_d3d11_state_after_evaluate(ctx);
             if !ngx_succeeded(res) {
-                bail!("NVSDK_NGX_D3D11_EvaluateFeature failed: {}", ngx_err_str(res));
+                let mut cd = D3D11_TEXTURE2D_DESC::default();
+                let mut dd = D3D11_TEXTURE2D_DESC::default();
+                let mut md = D3D11_TEXTURE2D_DESC::default();
+                let mut od = D3D11_TEXTURE2D_DESC::default();
+                color_in.GetDesc(&mut cd);
+                dlss_depth.GetDesc(&mut dd);
+                mv_in.GetDesc(&mut md);
+                color_out.GetDesc(&mut od);
+                bail!(
+                    "NVSDK_NGX_D3D11_EvaluateFeature failed: {} (Color={:?}, Depth={:?}, MV={:?}, Output={:?})",
+                    ngx_err_str(res),
+                    cd.Format,
+                    dd.Format,
+                    md.Format,
+                    od.Format
+                );
             }
             Ok(())
         }
@@ -1122,6 +1418,55 @@ mod tests {
             fallback_render_size(1024, 1024, DlssQuality::Quality),
             (683, 683)
         );
+    }
+
+    #[test]
+    fn test_effective_auto_exposure() {
+        // Unspecified (None) auto-enables only for positive finite non-unit exposure scales.
+        assert!(!effective_auto_exposure(None, 1.0));
+        assert!(effective_auto_exposure(None, 1.5));
+        assert!(effective_auto_exposure(None, 0.5));
+        assert!(!effective_auto_exposure(None, f32::NAN));
+        assert!(!effective_auto_exposure(None, 0.0));
+
+        // Explicit Some(false) / Some(true) is NEVER overridden by exposure_scale (H-04/M14).
+        assert!(!effective_auto_exposure(Some(false), 1.0));
+        assert!(!effective_auto_exposure(Some(false), 1.5));
+        assert!(!effective_auto_exposure(Some(false), 0.5));
+        assert!(effective_auto_exposure(Some(true), 1.0));
+        assert!(effective_auto_exposure(Some(true), 1.5));
+
+        // Without an exposure texture, DLSS.Exposure.Scale stays 1.0 so post.rs does not double-expose.
+        assert_eq!(effective_eval_exposure(1.0, 2.0, false), (1.0, 1.0));
+        assert_eq!(effective_eval_exposure(1.5, 2.0, true), (1.5, 2.0));
+        assert_eq!(effective_eval_exposure(f32::NAN, -1.0, true), (1.0, 1.0));
+    }
+
+    #[test]
+    fn test_dlss_create_flags_depth_inverted_and_auto_exposure() {
+        let rev = build_dlss_create_flags(false, true);
+        assert_ne!(rev & DLSS_FLAG_IS_HDR, 0);
+        assert_ne!(rev & DLSS_FLAG_MV_LOW_RES, 0);
+        assert_ne!(rev & DLSS_FLAG_DEPTH_INVERTED, 0);
+        assert_eq!(rev & DLSS_FLAG_AUTO_EXPOSURE, 0);
+
+        let fwd = build_dlss_create_flags(false, false);
+        assert_ne!(fwd & DLSS_FLAG_IS_HDR, 0);
+        assert_ne!(fwd & DLSS_FLAG_MV_LOW_RES, 0);
+        assert_eq!(
+            fwd & DLSS_FLAG_DEPTH_INVERTED,
+            0,
+            "Forward-Z must not set DLSS_FLAG_DEPTH_INVERTED"
+        );
+        assert_eq!(fwd & DLSS_FLAG_AUTO_EXPOSURE, 0);
+
+        let fwd_auto = build_dlss_create_flags(true, false);
+        assert_eq!(fwd_auto & DLSS_FLAG_DEPTH_INVERTED, 0);
+        assert_ne!(fwd_auto & DLSS_FLAG_AUTO_EXPOSURE, 0);
+
+        let rev_auto = build_dlss_create_flags(true, true);
+        assert_ne!(rev_auto & DLSS_FLAG_DEPTH_INVERTED, 0);
+        assert_ne!(rev_auto & DLSS_FLAG_AUTO_EXPOSURE, 0);
     }
 
     #[test]

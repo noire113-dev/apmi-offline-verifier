@@ -83,8 +83,52 @@ fn curve(dx: &Dx11Renderer, curve: &[[f32; 4]; 128]) -> Result<Srv> {
     Ok(srv.unwrap())
 }
 
+/// Constant buffer payload for `cs_uber_post` (`UberPostCb : register(b0)`).
+/// When `transparent_bg` is `true`, `g_uberOut` preserves `resolve.hlsl` subpixel alpha
+/// in `a` instead of forcing `1.0f` (`default: false`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UberPostCb {
+    pub dims: [f32; 4],
+    pub lut_params: [f32; 4],
+    pub bloom: [f32; 4],
+    pub vignette_color: [f32; 4],
+    pub vignette_params: [f32; 4],
+    pub final_grade: [f32; 4],
+    pub transparent_bg: bool,
+}
+
+impl Default for UberPostCb {
+    fn default() -> Self {
+        Self {
+            dims: [0.0; 4],
+            lut_params: [1.0 / 1024.0, 1.0 / 32.0, 31.0, 1.0],
+            bloom: [0.0; 4],
+            vignette_color: [0.0; 4],
+            vignette_params: [0.0; 4],
+            final_grade: [1.0, 0.0, 0.0, 0.0],
+            transparent_bg: false,
+        }
+    }
+}
+
+impl UberPostCb {
+    pub fn to_cb_floats(&self) -> [[f32; 4]; 6] {
+        let mut final_grade = self.final_grade;
+        final_grade[3] = if self.transparent_bg { 1.0 } else { 0.0 };
+        [
+            self.dims,
+            self.lut_params,
+            self.bloom,
+            self.vignette_color,
+            self.vignette_params,
+            final_grade,
+        ]
+    }
+}
+
 pub(crate) struct PostPlan {
     params: IngamePostParams,
+    transparent_bg: bool,
     passes: Vec<Pass>,
     final_pass: Pass,
     samplers: [Option<ID3D11SamplerState>; 2],
@@ -95,15 +139,39 @@ impl PostPlan {
         self.final_pass.w == width && self.final_pass.h == height
     }
 
+    #[allow(dead_code)]
     pub fn matches(&self, width: u32, height: u32, params: &IngamePostParams) -> bool {
-        self.has_size(width, height) && &self.params == params
+        self.matches_with_transparent_bg(width, height, params, false)
     }
 
+    pub fn matches_with_transparent_bg(
+        &self,
+        width: u32,
+        height: u32,
+        params: &IngamePostParams,
+        transparent_bg: bool,
+    ) -> bool {
+        self.has_size(width, height)
+            && self.transparent_bg == transparent_bg
+            && &self.params == params
+    }
+
+    #[allow(dead_code)]
     pub fn new(
         dx: &Dx11Renderer,
         width: u32,
         height: u32,
         params: &IngamePostParams,
+    ) -> Result<Self> {
+        Self::new_with_transparent_bg(dx, width, height, params, false)
+    }
+
+    pub fn new_with_transparent_bg(
+        dx: &Dx11Renderer,
+        width: u32,
+        height: u32,
+        params: &IngamePostParams,
+        transparent_bg: bool,
     ) -> Result<Self> {
         macro_rules! cs {
             ($name:literal) => {
@@ -166,7 +234,9 @@ impl PostPlan {
             let texel = |w: u32, h: u32| [1.0 / (w as f32), 1.0 / (h as f32)];
             let mut w = (width / 2).max(1);
             let mut h = (height / 2).max(1);
-            let mut low = add(&prefilter, None, None, w, h, texel(width, height), knee)?;
+            // `cs_bloom_prefilter` does not read `1/src_w, 1/src_h`; pass explicit premul flag in `.z`.
+            let prefilter_flags = [if transparent_bg { 1.0 } else { 0.0 }, 0.0];
+            let mut low = add(&prefilter, None, None, w, h, prefilter_flags, knee)?;
             let mut levels = Vec::with_capacity(5);
             while levels.len() < 5 && (w > 4 || h > 4) {
                 let nw = (w / 2).max(1);
@@ -193,14 +263,16 @@ impl PostPlan {
             if params.flip_y { 1.0 } else { 0.0 },
             params.uber_lut_params[3] * params.scene_exposure,
         ];
-        let data = [
+        let uber_cb = UberPostCb {
             dims,
-            params.uber_lut_params,
-            tint,
-            params.uber_vignette_color,
-            params.uber_vignette_params,
-            params.uber_final_grade,
-        ];
+            lut_params: params.uber_lut_params,
+            bloom: tint,
+            vignette_color: params.uber_vignette_color,
+            vignette_params: params.uber_vignette_params,
+            final_grade: params.uber_final_grade,
+            transparent_bg,
+        };
+        let data = uber_cb.to_cb_floats();
         let final_pass = Pass {
             shader: cs!("cs_uber_post"),
             cb: constant(dx, data.as_flattened())?,
@@ -213,6 +285,7 @@ impl PostPlan {
         };
         Ok(Self {
             params: params.clone(),
+            transparent_bg,
             passes,
             final_pass,
             samplers,
@@ -229,5 +302,20 @@ impl PostPlan {
         self.final_pass.run(ctx, Some(hdr));
         unbind(ctx);
         &self.final_pass.dest.tex
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uber_post_cb_transparent_bg_defaults_false_and_packs_flag() {
+        let mut cb = UberPostCb::default();
+        assert!(!cb.transparent_bg);
+        cb.final_grade = [1.0, 0.2, -0.1, 99.0];
+        assert_eq!(cb.to_cb_floats()[5][3], 0.0);
+        cb.transparent_bg = true;
+        assert_eq!(cb.to_cb_floats()[5][3], 1.0);
     }
 }

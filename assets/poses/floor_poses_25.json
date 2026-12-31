@@ -1083,10 +1083,10 @@
         ]
       },
       "arm_l": {
-        "out_deg": -12.2,
-        "forward_deg": -18.7,
-        "twist_deg": -8.8,
-        "elbow_deg": 0.0,
+        "out_deg": 9.0,
+        "forward_deg": -15.5,
+        "twist_deg": -30.0,
+        "elbow_deg": 14.0,
         "forearm_twist_deg": 72.3,
         "wrist_extend_deg": 53.0,
         "wrist_side_deg": -7.5,
@@ -1096,10 +1096,10 @@
         "clavicle_auto": true
       },
       "arm_r": {
-        "out_deg": -12.0,
-        "forward_deg": -18.6,
-        "twist_deg": -8.9,
-        "elbow_deg": 0.0,
+        "out_deg": 9.0,
+        "forward_deg": -15.5,
+        "twist_deg": -30.0,
+        "elbow_deg": 14.0,
         "forearm_twist_deg": 72.3,
         "wrist_extend_deg": 53.5,
         "wrist_side_deg": -7.5,
@@ -1797,7 +1797,7 @@
       },
       "pelvis": {
         "rot_deg": [
-          100.0,
+          94.0,
           -31.7,
           11.4
         ],
@@ -1809,9 +1809,9 @@
       },
       "spine": {
         "total_rot_deg": [
-          5.4,
+          -8.0,
           -21.3,
-          -47.5
+          -30.0
         ],
         "spine1_deg": [
           10.4,
@@ -1824,7 +1824,7 @@
           0.0
         ],
         "chest_deg": [
-          -13.2,
+          -20.0,
           0.0,
           0.0
         ]
@@ -1842,9 +1842,10 @@
         ]
       },
       "arm_l": {
-        "out_deg": 40.2,
-        "forward_deg": 172.7,
-        "twist_deg": -4.2,
+        "overhead_deg": 10.0,
+        "out_deg": 18.0,
+        "forward_deg": 171.0,
+        "twist_deg": -35.0,
         "elbow_deg": 18.8,
         "forearm_twist_deg": 58.0,
         "wrist_extend_deg": 0.5,
@@ -1855,9 +1856,10 @@
         "clavicle_auto": true
       },
       "arm_r": {
-        "out_deg": 44.6,
-        "forward_deg": 175.0,
-        "twist_deg": -9.8,
+        "overhead_deg": 10.0,
+        "out_deg": 18.0,
+        "forward_deg": 171.0,
+        "twist_deg": -38.0,
         "elbow_deg": 16.0,
         "forearm_twist_deg": 58.0,
         "wrist_extend_deg": 0.0,
@@ -1891,6 +1893,8 @@
         "auto_ground": true,
         "y_offset_m": 0.002,
         "contacts": [
+          "Chest",
+          "Head",
           "LowerArm_L",
           "Hand_L",
           "LowerArm_R",
@@ -2224,9 +2228,10 @@
         ]
       },
       "arm_l": {
-        "out_deg": 114.0,
-        "forward_deg": 146.6,
-        "twist_deg": -6.0,
+        "overhead_deg": 18.0,
+        "out_deg": 16.0,
+        "forward_deg": 164.0,
+        "twist_deg": -77.0,
         "elbow_deg": 91.1,
         "forearm_twist_deg": 6.2,
         "wrist_extend_deg": -60.0,
@@ -2273,6 +2278,9 @@
         "auto_ground": true,
         "y_offset_m": -0.003,
         "contacts": [
+          "Pelvis",
+          "Chest",
+          "Head",
           "Thigh_L",
           "Foot_L",
           "Toes_L",
@@ -3026,8 +3034,10 @@
         "auto_ground": true,
         "y_offset_m": -0.001,
         "contacts": [
+          "Pelvis",
           "Spine2",
           "Chest",
+          "Head",
           "LowerArm_L",
           "Hand_L",
           "LowerArm_R",

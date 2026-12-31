@@ -1,11 +1,14 @@
 // Input is RGBA16F from the scene (or DLSS). The output is the original
-// CPU path's linear RGBA32F, with foreground coverage in alpha, before bloom.
+// CPU path's linear RGBA32F, with foreground coverage (opaque mode) or
+// premultiplied linear alpha (transparent_bg mode) in alpha, before bloom.
 cbuffer Resolve : register(b0) {
     float3 clearRgb;
     float exposure;
     uint2 size;
     uint frame;
     uint samples;
+    uint transparentBg;
+    uint3 _pad;
 };
 Texture2D<float4> inputTex : register(t0);
 RWTexture2D<float4> result : register(u0);
@@ -19,6 +22,11 @@ float clean(float v) {
 float4 readPixel(uint2 pos) {
     float4 raw = inputTex.Load(int3(pos, 0));
     float3 rgb = float3(clean(raw.r), clean(raw.g), clean(raw.b));
+    if (transparentBg != 0u) {
+        // Premultiplied linear RGBA: preserve continuous [0,1] alpha directly without
+        // binary 0/1 collapse or clearRgb tolerance heuristics (M28/HIGH-04).
+        return float4(rgb, min(1.0f, clean(raw.a)));
+    }
     bool fg = clean(raw.a) > 1e-3f || any(abs(rgb - clearRgb) >= 2e-3f);
     return float4(rgb, fg ? 1.0f : 0.0f);
 }
@@ -51,7 +59,8 @@ void statistics(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 
             float4 c = inputTex.Load(int3(base + uint2(x,y), 0));
             if (c.a > 1e-3f) {
                 ++count;
-                precise float3 lit = c.rgb * exposure;
+                float3 rgb = (transparentBg != 0u) ? (c.rgb / c.a) : c.rgb;
+                precise float3 lit = rgb * exposure;
                 sum += (double3)float3(clean(lit.x), clean(lit.y), clean(lit.z));
             }
         }
@@ -81,6 +90,36 @@ void temporal(uint3 id : SV_DispatchThreadID) {
         coverage = prev.coverage;
     }
     float4 c = readPixel(id.xy);
+    if (transparentBg != 0u) {
+        precise double a = (double)c.a;
+        precise double3 premul = (double3)c.rgb;
+        precise double3 straight = (a > 1e-5L) ? (premul / a) : (double3)0.0L;
+        precise double luma = asdouble(0x0f9096bcu,0x3fcb367au)*straight.r
+                            + asdouble(0x1c432ca5u,0x3fe6e2ebu)*straight.g
+                            + asdouble(0xfec56d5du,0x3fb27bb2u)*straight.b;
+        precise double weight = 1.0L / (1.0L + luma);
+        weighted += double4(premul * weight, a * weight);
+        float cov_f = (frame != 0) ? asfloat(coverage) : 0.0f;
+        cov_f += c.a;
+        coverage = asuint(cov_f);
+        if (frame + 1 == samples) {
+            precise double invN = 1.0L / (double)samples;
+            precise double final_a = min(1.0L, (double)cov_f * invN);
+            precise double3 out_premul = (weighted.a > 1e-12L)
+                ? ((weighted.rgb / weighted.a) * final_a)
+                : (double3)0.0L;
+            result[id.xy] = float4((float3)out_premul, (float)final_a);
+        } else {
+            Accum next;
+            asuint(weighted.x, next.lo.x, next.hi.x);
+            asuint(weighted.y, next.lo.y, next.hi.y);
+            asuint(weighted.z, next.lo.z, next.hi.z);
+            asuint(weighted.w, next.lo.w, next.hi.w);
+            next.coverage = coverage;
+            history[index] = next;
+        }
+        return;
+    }
     precise double3 rgb = (double3)c.rgb;
     // Exact IEEE 754 binary64 encodings of the three CPU luminance weights.
     precise double luma = asdouble(0x0f9096bcu,0x3fcb367au)*rgb.r

@@ -70,7 +70,8 @@ fn numbered_names(dir: &Path, prefix: &str) -> windows::core::Result<Vec<OsStrin
 pub(crate) fn draw_names(dir: &Path, id: &str) -> Result<Vec<OsString>> {
     let prefix = format!("{id}-");
     if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && !dir.as_os_str().is_empty() {
-        if let Ok(names) = numbered_names(dir, &prefix) {
+        if let Ok(mut names) = numbered_names(dir, &prefix) {
+            names.sort();
             return Ok(names);
         }
     }
@@ -83,6 +84,7 @@ pub(crate) fn draw_names(dir: &Path, id: &str) -> Result<Vec<OsString>> {
             names.push(name);
         }
     }
+    names.sort();
     Ok(names)
 }
 

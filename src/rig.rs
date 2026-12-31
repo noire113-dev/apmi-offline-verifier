@@ -4,7 +4,7 @@
 //!
 //! All positions are rest-pose object space in meters: +Y up, +Z forward, character left = -X.
 
-use crate::xmath::{solve_3x3_least_squares, Mat4, Vec3};
+use crate::xmath::{Mat4, Vec3};
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -108,6 +108,13 @@ pub struct PartRemapSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowerRangeSpec {
+    pub first_bone: usize,
+    pub last_bone: usize,
+    pub leader_bone: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RigSpec {
     pub name: String,
     pub canonical_bone_count: usize,
@@ -127,6 +134,10 @@ pub struct RigSpec {
     pub colliders: Vec<CapsuleColliderSpec>,
     #[serde(default)]
     pub parts: Vec<PartRemapSpec>,
+    /// Inclusive bone index ranges `(first_bone..=last_bone)` without a `JointSpec` that follow
+    /// `leader_bone` instead of the pelvis (e.g. fingers, hair roots, limb helpers).
+    #[serde(default)]
+    pub followers: Vec<FollowerRangeSpec>,
 }
 
 fn all_finite(v: &[f64]) -> bool {
@@ -159,6 +170,7 @@ impl RigSpec {
 
     /// Checks index bounds, duplicates, parameter ranges, and that the hierarchy is acyclic.
     pub fn validate(&self) -> Result<()> {
+        const MIN_CHAIN_BONE_LEN: f64 = 1e-6;
         let n = self.canonical_bone_count;
         ensure!(n > 0, "canonical_bone_count must be > 0");
         for (label, bone) in [
@@ -184,8 +196,33 @@ impl RigSpec {
                 "Joint '{name}' has a non-finite rest position"
             );
         }
+        if !self.joints.is_empty() {
+            for (label, bone) in [
+                ("head_bone", self.head_bone),
+                ("chest_bone", self.chest_bone),
+                ("pelvis_bone", self.pelvis_bone),
+            ] {
+                if let Some(b) = bone {
+                    ensure!(
+                        joint_ids.contains(&b),
+                        "{label} {b} has no joint entry in rig '{}'",
+                        self.name
+                    );
+                }
+            }
+            for j in &self.joints {
+                if let Some(p) = j.parent {
+                    ensure!(
+                        joint_ids.contains(&p),
+                        "Joint '{}' parent {p} has no joint entry",
+                        j.name
+                    );
+                }
+            }
+        }
         self.check_acyclic()?;
 
+        let joints = self.joint_map();
         let groups: HashSet<&str> = self.colliders.iter().map(|c| c.group.as_str()).collect();
         let mut chain_bones = HashSet::new();
         for c in &self.chains {
@@ -200,6 +237,30 @@ impl RigSpec {
                 ensure!(
                     chain_bones.insert(b),
                     "Chain '{name}' bone {b} is already driven by a chain"
+                );
+                let j = joints[&b];
+                ensure!(
+                    j.parent.is_some(),
+                    "Chain '{name}' bone {b} ('{}') is a root bone and has no parent to follow",
+                    j.name
+                );
+                let tail = j.rest_tail.or_else(|| {
+                    c.bones
+                        .iter()
+                        .filter_map(|cb| joints.get(cb))
+                        .find(|cj| cj.parent == Some(b))
+                        .map(|cj| cj.rest_pivot)
+                });
+                let tail = tail.with_context(|| {
+                    format!(
+                        "Chain '{name}' bone {b} ('{}') needs `rest_tail` (missing tip rest_tail)",
+                        j.name
+                    )
+                })?;
+                ensure!(
+                    Vec3(tail).sub(Vec3(j.rest_pivot)).len() > MIN_CHAIN_BONE_LEN,
+                    "Chain '{name}' bone {b} ('{}') has zero length",
+                    j.name
                 );
             }
             for g in &c.collider_groups {
@@ -239,6 +300,12 @@ impl RigSpec {
         for c in &self.colliders {
             let (name, bone) = (&c.name, c.bone);
             ensure!(bone < n, "Collider '{name}' bone {bone} out of range (bone count {n})");
+            if !self.joints.is_empty() {
+                ensure!(
+                    joint_ids.contains(&bone),
+                    "Collider '{name}' bone {bone} has no joint entry"
+                );
+            }
             ensure!(
                 all_finite(&c.p0_rest)
                     && all_finite(&c.p1_rest)
@@ -248,8 +315,15 @@ impl RigSpec {
             );
         }
 
+        let mut part_ids = HashSet::new();
         for p in &self.parts {
             let (name, count) = (&p.name, p.bone_count);
+            ensure!(count > 0, "Part '{name}' bone_count must be > 0");
+            ensure!(
+                part_ids.insert(p.part_id),
+                "Duplicate part_id {} ('{name}')",
+                p.part_id
+            );
             ensure!(
                 p.attach_matrix.map_or(true, |m| all_finite(&m)),
                 "Part '{name}' has a non-finite attach_matrix"
@@ -260,6 +334,27 @@ impl RigSpec {
                 ensure!(pb < count, "Part '{name}' part_bone {pb} out of range ({count})");
                 ensure!(cb < n, "Part '{name}' canonical_bone {cb} out of range ({n})");
                 ensure!(seen.insert(pb), "Part '{name}' maps part_bone {pb} twice");
+            }
+        }
+
+        for f in &self.followers {
+            ensure!(
+                f.first_bone <= f.last_bone && f.last_bone < n,
+                "Follower range {}..={} out of range (bone count {n})",
+                f.first_bone,
+                f.last_bone
+            );
+            ensure!(
+                f.leader_bone < n,
+                "Follower leader_bone {} out of range (bone count {n})",
+                f.leader_bone
+            );
+            if !self.joints.is_empty() {
+                ensure!(
+                    joint_ids.contains(&f.leader_bone),
+                    "Follower leader_bone {} has no joint entry",
+                    f.leader_bone
+                );
             }
         }
         Ok(())
@@ -384,8 +479,8 @@ impl RigSpec {
 
         // Single-bone chest spring chains (31, 32) and a 2-bone back-hair spring chain (33 -> 34).
         joints.extend([
-            joint(31, "ChestSpring_L", Some(4), [-0.035, 1.26, 0.02], Some([-0.075, 1.27, 0.11])),
-            joint(32, "ChestSpring_R", Some(4), [0.035, 1.26, 0.02], Some([0.075, 1.27, 0.11])),
+            joint(31, "ChestSpring_L", Some(4), [-0.040, 1.240, 0.025], Some([-0.08, 1.25, 0.10])),
+            joint(32, "ChestSpring_R", Some(4), [0.040, 1.240, 0.025], Some([0.08, 1.25, 0.10])),
             joint(33, "HairBack_1", Some(6), [0.0, 1.48, -0.11], Some([0.0, 1.32, -0.15])),
             joint(34, "HairBack_2", Some(33), [0.0, 1.32, -0.15], Some([0.0, 1.15, -0.17])),
         ]);
@@ -452,6 +547,7 @@ impl RigSpec {
             chains,
             colliders,
             parts: Vec::new(),
+            followers: Vec::new(),
         }
     }
 }
@@ -480,6 +576,50 @@ fn capsule(
 /// `[c 1] * (M[b] - M[p]) = 0` in every pose. Poses where the joint barely rotates relative
 /// to its parent are skipped. Returns `None` for roots, for joints that never articulate, and
 /// for pure hinges (the pivot is then ambiguous along the hinge axis).
+/// Solves `min ||A x - b||^2` with a strict condition-number guard (`min_pivot > scale * 1e-6`)
+/// so `f32`-rounded 1-DOF hinge noise cannot pass the rank check and explode along the hinge axis.
+fn solve_3x3_pivot_guarded(rows: &[([f64; 3], f64)]) -> Option<Vec3> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut m = [[0.0f64; 4]; 3];
+    for (a, b) in rows {
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += a[i] * a[j];
+            }
+            m[i][3] += a[i] * b;
+        }
+    }
+    let scale = m[0][0].max(m[1][1]).max(m[2][2]);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    // Reject ill-conditioned normal matrices (kappa(A^T A) >= 1e6 -> kappa(A) >= 1e3),
+    // which catches f32 hinge-axis rounding noise (~1e-11..1e-8 * scale).
+    let cond_tol = scale * 1e-6;
+    for col in 0..3 {
+        let piv = (col..3).max_by(|&i, &j| m[i][col].abs().total_cmp(&m[j][col].abs()))?;
+        m.swap(col, piv);
+        if !m[col][col].is_finite() || m[col][col].abs() <= cond_tol {
+            return None;
+        }
+        for r in col + 1..3 {
+            let f = m[r][col] / m[col][col];
+            for k in col..4 {
+                m[r][k] -= f * m[col][k];
+            }
+        }
+    }
+    let mut x = [0.0f64; 3];
+    for i in (0..3).rev() {
+        let tail: f64 = (i + 1..3).map(|k| m[i][k] * x[k]).sum();
+        x[i] = (m[i][3] - tail) / m[i][i];
+    }
+    let x = Vec3(x);
+    x.is_finite().then_some(x)
+}
+
 pub fn estimate_pivots_from_multi_pose(
     poses: &[Vec<Mat4>],
     parent_of: &[Option<usize>],
@@ -506,7 +646,7 @@ pub fn estimate_pivots_from_multi_pose(
                     rows.push(([d(0), d(1), d(2)], -d(3)));
                 }
             }
-            solve_3x3_least_squares(&rows, 0.0)
+            solve_3x3_pivot_guarded(&rows)
         })
         .collect()
 }
@@ -569,6 +709,15 @@ pub fn estimate_pivots_from_weights(
         "parent_of has {} entries, expected {bone_count}",
         parent_of.len()
     );
+    for (bone, parent) in parent_of.iter().enumerate() {
+        if let Some(p) = *parent {
+            ensure!(
+                p < bone_count,
+                "Parent index {p} of bone {bone} out of range ({bone_count})"
+            );
+            ensure!(p != bone, "Bone {bone} cannot be its own parent");
+        }
+    }
 
     // Weighted position sums (sum, mass) per bone.
     let mut seam = vec![(Vec3::zero(), 0.0f64); bone_count];
@@ -596,7 +745,19 @@ pub fn estimate_pivots_from_weights(
                 bone < bone_count,
                 "Vertex {v} references bone {bone} (bone count {bone_count})"
             );
-            influences.push((bone, w));
+            // Merge duplicate bone indices across lanes on the same vertex.
+            if let Some(existing) = influences.iter_mut().find(|(b, _)| *b == bone) {
+                existing.1 += w;
+            } else {
+                influences.push((bone, w));
+            }
+        }
+        let w_sum: f64 = influences.iter().map(|&(_, w)| w).sum();
+        if w_sum > MIN_WEIGHT {
+            let inv_sum = 1.0 / w_sum;
+            for (_, w) in &mut influences {
+                *w *= inv_sum;
+            }
         }
 
         for &(bone, w) in &influences {
@@ -608,7 +769,7 @@ pub fn estimate_pivots_from_weights(
             let Some(parent) = parent_of[bone] else {
                 continue;
             };
-            for &(_, wp) in influences.iter().filter(|(b, _)| *b == parent) {
+            if let Some(&(_, wp)) = influences.iter().find(|(b, _)| *b == parent) {
                 let k = w * wp;
                 let acc = &mut seam[bone];
                 *acc = (acc.0.add(pos.mul_scalar(k)), acc.1 + k);
@@ -622,7 +783,6 @@ pub fn estimate_pivots_from_weights(
     let mut child_pivots = vec![(Vec3::zero(), 0.0f64); bone_count];
     for (pivot, parent) in pivots.iter().zip(parent_of) {
         if let (Some(c), Some(p)) = (*pivot, *parent) {
-            ensure!(p < bone_count, "Parent index {p} out of range ({bone_count})");
             child_pivots[p] = (child_pivots[p].0.add(c), child_pivots[p].1 + 1.0);
         }
     }
@@ -677,6 +837,7 @@ mod tests {
             chains: Vec::new(),
             colliders: Vec::new(),
             parts: Vec::new(),
+            followers: Vec::new(),
         }
     }
 
@@ -800,7 +961,10 @@ mod tests {
     fn json_defaults_and_load() {
         let json = r#"{
             "name": "t", "canonical_bone_count": 2,
-            "joints": [{ "id": 1, "name": "a", "parent": 0, "rest_pivot": [0, 1, 0] }],
+            "joints": [
+                { "id": 0, "name": "root", "rest_pivot": [0, 1.1, 0] },
+                { "id": 1, "name": "a", "parent": 0, "rest_pivot": [0, 1, 0], "rest_tail": [0, 0.9, 0] }
+            ],
             "chains": [{ "name": "c", "bones": [1], "omega_rad": 10, "zeta": 0.5 }]
         }"#;
         let path = std::env::temp_dir().join(format!("apmi_rig_{}.json", std::process::id()));
@@ -864,6 +1028,90 @@ mod tests {
             }],
         });
         assert!(bad_part.validate().is_err());
+
+        // Zero part bone_count & duplicate part_id
+        let mut zero_part = RigSpec::example_humanoid();
+        zero_part.parts.push(PartRemapSpec {
+            part_id: 1,
+            name: "empty".into(),
+            bone_count: 0,
+            attach_matrix: None,
+            bone_map: vec![],
+        });
+        assert!(zero_part.validate().is_err());
+
+        let mut dup_part = RigSpec::example_humanoid();
+        for name in ["p1", "p2"] {
+            dup_part.parts.push(PartRemapSpec {
+                part_id: 7,
+                name: name.into(),
+                bone_count: 1,
+                attach_matrix: None,
+                bone_map: vec![],
+            });
+        }
+        assert!(dup_part.validate().is_err());
+
+        // Follower bounds & orphan leader checks
+        let mut good_foll = RigSpec::example_humanoid();
+        good_foll.followers.push(FollowerRangeSpec {
+            first_bone: 35,
+            last_bone: 39,
+            leader_bone: 12,
+        });
+        good_foll.validate().unwrap();
+        let mut bad_foll = RigSpec::example_humanoid();
+        bad_foll.followers.push(FollowerRangeSpec {
+            first_bone: 36,
+            last_bone: 35,
+            leader_bone: 12,
+        });
+        assert!(bad_foll.validate().is_err());
+        let mut orphan_leader = RigSpec::example_humanoid();
+        orphan_leader.followers.push(FollowerRangeSpec {
+            first_bone: 35,
+            last_bone: 36,
+            leader_bone: 39,
+        });
+        assert!(orphan_leader.validate().is_err());
+
+        // Orphan head_bone / parent / collider bone
+        let mut orphan_head = tiny_rig(&[None, Some(0)]);
+        orphan_head.canonical_bone_count = 3;
+        orphan_head.head_bone = Some(2);
+        assert!(orphan_head.validate().is_err());
+
+        // Root bone in chain, missing tip rest_tail, and zero-length chain bone
+        let mut root_chain = tiny_rig(&[None, Some(0)]);
+        root_chain.joints[0].rest_tail = Some([0.0, -0.1, 0.0]);
+        root_chain.chains.push(SpringChainSpec {
+            name: "root_c".into(),
+            bones: vec![0],
+            omega_rad: 10.0,
+            zeta: 0.5,
+            gravity: default_gravity(),
+            gravity_power: 0.25,
+            angle_limit_deg: 30.0,
+            radius: 0.02,
+            root_inertia: 0.85,
+            native_mode: NativeBoneMode::Solver,
+            collider_groups: vec![],
+            omega_tip_scale: 1.0,
+            zeta_tip_scale: 1.0,
+            angle_limit_tip_scale: 1.0,
+        });
+        assert!(root_chain.validate().is_err());
+
+        let mut no_tip = tiny_rig(&[None, Some(0)]);
+        no_tip.chains.push(SpringChainSpec {
+            bones: vec![1],
+            ..root_chain.chains[0].clone()
+        });
+        assert!(no_tip.validate().is_err());
+
+        let mut zero_len = no_tip.clone();
+        zero_len.joints[1].rest_tail = Some(zero_len.joints[1].rest_pivot);
+        assert!(zero_len.validate().is_err());
     }
 
     #[test]
@@ -899,6 +1147,23 @@ mod tests {
         assert!(pivots[0].is_none() && pivots[2].is_none() && pivots[4].is_none());
         assert_vec(pivots[1].unwrap(), pivot1, 1e-6);
         assert_vec(pivots[3].unwrap(), pivot3, 1e-6);
+
+        // f32-rounded pure 1-DOF hinge across many poses must still return None (no hinge explosion).
+        let f32_hinge_poses: Vec<Vec<Mat4>> = (1..=20)
+            .map(|k| {
+                let root = Mat4::from_root(Vec3::new(k as f64 * 0.1, 0.0, -0.5), 0.13 * k as f64);
+                let hinge = Mat4::rot_about_pivot(
+                    Vec3::new(1.0, 0.0, 0.0),
+                    0.12 * k as f64,
+                    pivot3,
+                )
+                .mul(&root);
+                let bytes = Mat4::to_bytes_le(&[root, hinge]);
+                Mat4::from_bytes_le(&bytes).unwrap()
+            })
+            .collect();
+        let f32_pivots = estimate_pivots_from_multi_pose(&f32_hinge_poses, &[None, Some(0)]);
+        assert!(f32_pivots[1].is_none(), "f32 hinge exploded: {:?}", f32_pivots[1]);
     }
 
     /// Strip along +Z at (0.05, 1.2): bone 0 blends into bone 1 symmetrically around z = 0.
@@ -946,5 +1211,26 @@ mod tests {
         assert!(estimate_pivots_from_weights(&vb[..79], &wb, 32, 2, &parents).is_err());
         assert!(estimate_pivots_from_weights(&vb, &wb, 32, 1, &parents[..1]).is_err());
         assert!(estimate_pivots_from_weights(&vb, &wb, 32, 3, &parents).is_err());
+        // Out-of-range parent index and self-parent must be caught even without seam vertices.
+        assert!(estimate_pivots_from_weights(&vb, &wb, 32, 2, &[None, Some(99)]).is_err());
+        assert!(estimate_pivots_from_weights(&vb, &wb, 32, 2, &[None, Some(1)]).is_err());
+
+        // Duplicate bone lanes on the same vertex merge cleanly before dominance/seam math.
+        let mut vb_dup = Vec::new();
+        let mut wb_dup = Vec::new();
+        for (z, w1) in [(0.0f32, 0.5f32), (0.1, 0.6)] {
+            let mut v = [0.0f32; 10];
+            v[..3].copy_from_slice(&[0.05, 1.2, z]);
+            vb_dup.extend(v.iter().flat_map(|f| f.to_le_bytes()));
+            // Split bone 1 weight across two lanes (0.3 + 0.3 = 0.6 >= 0.5).
+            let weights = [1.0 - w1, w1 * 0.5, w1 * 0.5, 0.0f32];
+            let indices = [0u32, 1, 1, 0];
+            wb_dup.extend(weights.iter().flat_map(|f| f.to_le_bytes()));
+            wb_dup.extend(indices.iter().flat_map(|u| u.to_le_bytes()));
+        }
+        let (p_dup, t_dup) =
+            estimate_pivots_from_weights(&vb_dup, &wb_dup, 32, 2, &[None, Some(0)]).unwrap();
+        assert!(p_dup[1].is_some());
+        assert!(t_dup[1].is_some());
     }
 }
